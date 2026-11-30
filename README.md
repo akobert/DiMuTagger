@@ -219,6 +219,7 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   over a TB, so use `--max-files` (or a preselection) for full runs.
 
 Still open:
-- A worker-writable skim destination on coffea-casa (`runner.probe_destination`).
+- A worker-writable skim destination on coffea-casa: the notebook's storage check shows what the pod and a
+  worker can see, and `runner.probe_destination` confirms a choice.
 - Histogram ranges on full samples.
 - Run 3: no LLPNanoAODs yet; era is carried as metadata only.
