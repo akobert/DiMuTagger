@@ -1,0 +1,224 @@
+# DiMuTagger
+
+Development space for a **displaced di-muon tagger**: given a reconstructed
+muon pair with a common vertex, decide whether it comes from a long-lived
+particle (signal) or from something else.
+
+It reads existing **LLPNanoAOD** files ([LLPNanoAOD](https://github.com/kerstinlovisa/LLPNanoAOD))
+and builds on the **sidm** package ([SIDM](https://github.com/btcardwell/SIDM))
+for the NanoEvents schema, the sample lists (location YAMLs), cross sections,
+luminosity and the coffea-casa Dask setup. The framework (truth labels,
+skims, plots, tests) follows the earlier DiMuonTagger `analysis/`, rewritten
+for LLPNanoAOD input; the DiMuonTagger custom NanoAOD (`DiMuonVtx`) is not used.
+
+Status: steps 1 (training/validation datasets) and 2 (examination code) are in
+place, tested on synthetic files and run locally on one real file each of
+SIDM 4Mu signal, QCD, DYJetsToLL and DoubleMuon data (see
+[Checks on real files](#checks-on-real-files)). They have not run on
+coffea-casa or on full samples yet. The tagger itself (step 3) is not started.
+
+```
+config.yaml               truth (LLP pdgIds, DSA matching), triggers, split, skims, dataset building
+samples/samples.yaml      which SIDM samples (by SIDM location YAML and sample-name pattern)
+dimutagger/
+  samples.py              samples.yaml -> coffea fileset via sidm.tools.utilities.make_fileset
+  schema.py               sidm's LLPNanoAODSchema + two coffea compatibility fixes
+  candidates.py           dimuon-vertex candidates as flat arrays + derived quantities
+  truth.py                gen-ancestry walk, DSA Delta R matching, truth labels
+  processor.py            DiMuProcessor: histograms, cutflow, per-candidate parquet skims
+  runner.py               executors (coffea-casa Dask via sidm), run/save helpers
+  plotting.py             shape plots, signal efficiency, cutflow and ancestor tables
+  datasets.py             skims -> train.parquet / validation.parquet
+  examine.py              feature shapes, single-feature AUC ranking, correlations
+scripts/                  make_fileset, inspect_file, run, plot, build_datasets, examine_datasets
+notebooks/coffea_casa.ipynb   the whole chain on coffea-casa
+tests/                    pytest on synthetic LLPNanoAOD files
+```
+
+## Inputs: what LLPNanoAOD provides
+
+Only 2018 LLPNanoAODs exist so far (SIDM's `sidm/configs/ntuples/*.yaml`):
+SIDM signal `BsTo2DpTo4Mu` / `BsTo2DpTo2Mu2e` (v10, `LLPnanoAODv2`), the
+unskimmed backgrounds (QCD μ-enriched, TTJets, DY, WW/WZ/ZZ) and DoubleMuon
+2018 data. Some backgrounds and the data sit in `LLPnanoAODv1` directories;
+the one DY and one data file checked there still have every branch read here,
+refitted tracks included.
+
+A **candidate** is one row of a LLPNanoAOD muon-vertex table
+(`LLPnanoAOD/plugins/MuonVertexTableProducer.cc`):
+
+| pair_type | table | leg 1 | leg 2 |
+|---|---|---|---|
+| 0 `pat_pat` | `PatMuonVertex` | Muon | Muon |
+| 1 `pat_dsa` | `PatDSAMuonVertex` | Muon | DSAMuon |
+| 2 `dsa_dsa` | `DSAMuonVertex` | DSAMuon | DSAMuon |
+
+Facts about those tables that the code handles:
+
+- A row is written only if the Kalman fit is valid and the two-track DCA is
+  ≤ 15 cm (or not computable), so `isValid` is always 1.
+- Leg indices `originalMuonIdx1/2` (floats, like every LLPNanoAOD column) point
+  at Muon or DSAMuon depending on the table.
+- `vxy` is measured from (0, 0), not from the beam spot. `lxy_bs` is recomputed
+  from `vx, vy` and the `BS` table (the 2018 beam spot is ~1 mm off the origin).
+  Errors ignore the x–y covariance, as the producer's `vxySigma` does.
+- There is no dimuon mass, pT or pointing angle. They are computed from the
+  refitted tracks (`<table>RefittedTracks`, momenta at the vertex); without
+  them (LLPnanoAODv1) the legs' own momenta are used and `momenta_at_vertex = 0`.
+- DSAMuon has no gen match: DSA legs are matched to the nearest final-state gen
+  muon in ΔR (`truth.dsa_match`, default ΔR < 0.3). Muon legs use `Muon_genPartIdx`.
+- PatDSA pairs include a muon paired with its own DSA copy. `shared_segments`
+  (segments the DSA leg shares with the Muon leg, from `DSAMuon_muonMatchN`)
+  identifies these; truth labels them `other` (same gen muon).
+
+Branches a file lacks become NaN and are listed under "Branches missing" in
+`cutflow.md`. `scripts/inspect_file.py` shows this per file without running coffea.
+
+## Install
+
+**coffea-casa.** Clone DiMuTagger, then install sidm in the notebook pod
+(`pip install git+https://github.com/btcardwell/SIDM.git`, or clone SIDM and run
+its `setup.sh`). Use the image's coffea. The Dask workers get sidm from
+`sidm.tools.scaleout.make_dask_client` (pip install from GitHub) and DiMuTagger
+as a zip uploaded by `runner.ship_package_to_workers`.
+
+**Locally** (Python ≥ 3.10): `pip install -r requirements.txt`, then
+`pip install -e <SIDM checkout>` or `export SIDM_PATH=<SIDM checkout>`.
+
+Three compatibility fixes live in `dimutagger/schema.py`, so SIDM itself is unchanged:
+- coffea ≥ 2025.x validates `PtEtaPhiMCandidate` records and LLPNanoAOD's
+  DSAMuon has no `mass`: `DiMuSchema` adds `DSAMuon_mass` (muon mass) through
+  coffea's `full_like_items` hook, as coffea does for `Photon_mass`.
+- The same validation rejects GenPart records holding both `pt, eta, phi` and
+  LLPNanoAOD's extra `px, py, pz`: `DiMuSchema` renames those to
+  `GenPart_extPx/extPy/extPz` (coffea's `rename_items` hook).
+- coffea's `local2global` rejects float indices: the same patch SIDM applies
+  in `sidm_processor.py` is installed (that module needs fastjet).
+
+## Workflow
+
+```bash
+python3 scripts/make_fileset.py --tag test --max-files 2          # filesets/test.json (xcache paths)
+python3 scripts/inspect_file.py <one or more LLPNanoAOD files>     # branches, versions, index sanity
+python3 scripts/run.py --fileset filesets/test.json --maxchunks 1 --skim-dest /some/dir/skims
+python3 scripts/plot.py outputs/test/hists.coffea
+python3 scripts/build_datasets.py outputs/test/summary.json --out datasets/test
+python3 scripts/examine_datasets.py datasets/test
+```
+
+On coffea-casa, run `run.py --executor dask` (scheduler `tls://localhost:8786`)
+with a `--skim-dest` the workers can write, or use
+[`notebooks/coffea_casa.ipynb`](notebooks/coffea_casa.ipynb), which runs all of the above.
+Outside coffea-casa, `make_fileset.py --redirector root://cmseos.fnal.gov/`
+replaces the `root://xcache//` paths.
+
+### Samples
+
+`samples/samples.yaml` groups SIDM samples by role. Enabled by default: both
+SIDM signals, QCD μ-enriched, TTJets, DYJetsToMuMu and WW/WZ/ZZ (unskimmed).
+`drell_yan_ll` (DYJetsToLL, overlaps DYJetsToMuMu) and `data_2018` are off and
+can be selected with `--groups`. Dataset names are the SIDM sample names, so
+`sidm.tools.utilities.get_xs` finds the cross sections.
+
+### Truth labels
+
+Each leg's gen muon is walked up the mother chain. A candidate gets the first label that applies:
+
+| label | condition |
+|---|---|
+| `signal` | both legs matched to *distinct* gen muons from the same LLP (dark photon, pdgId 32) |
+| `llp_partial` | an LLP is involved, but not both legs from the same one (e.g. one muon from each dark photon) |
+| `heavy_flavour` | a leg has an open b/c hadron ancestor |
+| `prompt` | both legs `isPrompt`, or from a prompt quarkonium |
+| `unmatched` | a leg has no gen match |
+| `other` | the rest, including two legs matched to the same gen muon |
+| `data` | no GenPart |
+
+### Processor outputs (`outputs/<tag>/`)
+
+- `hists.coffea`: per dataset, histograms with `category` × `pair_type` axes
+  (mass, pT, Lxy and significance, χ²/ndof, cos α, DCA, ΔR, isolation, hit
+  pattern, leg pT/η/dxy significance, ...), the Lxy residual for signal, the
+  gen LLP→μμ efficiency vs true Lxy per pair type (`llp_den`, `llp_num`), and
+  ancestor tables; plus the cutflow, `sumw` and missing branches.
+- `summary.json`: per-dataset metadata, `sumw` (genWeight sum over the events
+  in the files, the normalisation as in SIDM), `sumw_runs` (Runs tree, a
+  cross-check only: SIDM's census found it undercounts in some signal files)
+  and skim file list.
+- Skims: one parquet file per chunk, one row per candidate, ~300 columns: the
+  vertex-table columns, derived quantities (`lxy_bs`, `lxy_bs_sig`, `mass`,
+  `cos_alpha_xy`, `shared_segments`, ...), both legs (`mu1_*`, `mu2_*`,
+  including refitted-track variables `mu*_refit_*`), triggers (`HLT_*`,
+  `trigger_any`), truth (`label`, `mu*_gen_*`, `gen_lxy`), `weight`
+  (genWeight), `split_u`, and the dataset metadata.
+
+### Training and validation datasets (`build_datasets.py`)
+
+From the skims, per `dataset` in `config.yaml`:
+- **Preselection**: pandas query strings (none by default).
+- **Target**: 1 for `signal` candidates in signal samples; 0 for every
+  candidate in background samples and for the non-signal candidates of signal
+  samples (`signal_sample_negatives`, e.g. `llp_partial`: hard negatives).
+  Data is never used.
+- **Split**: by event, from a hash of (run, lumi, event, seed):
+  `split_u < 0.3` → validation, else train.
+- **Weights**: `weight` (genWeight), `xsec_weight` (lumi·xs/sumw·genWeight),
+  `sample_weight` (each dataset sums to 1), and a default `train_weight`:
+  signal samples equal, background by cross section, signal-sample negatives
+  25 % of the background total, each class summing to 1 per split.
+- Output: `train.parquet`, `validation.parquet`, `manifest.json/.md` (counts per
+  dataset, split, class and pair type).
+
+### Examination (`examine_datasets.py`)
+
+`report.md` and `features.csv`: composition tables; per feature and pair-type
+group, NaN fraction per class, weighted means, single-feature ROC AUC (signal vs
+background) and train-vs-validation KS distance per class. Plots: signal vs
+background, train vs validation, for the best features by AUC (or a given
+list), and weighted correlation matrices.
+
+## Tests
+
+```bash
+SIDM_PATH=<SIDM checkout> python3 -m pytest
+```
+
+`tests/synthetic.py` writes three LLPNanoAOD-like files with hand-built events:
+an LLPnanoAODv2-like SIDM signal (two dark photons, one decaying inside the
+tracker into PAT muons and one outside it into DSA muons, plus a PAT muon with
+its own DSA copy), an LLPnanoAODv1-like QCD file without refitted tracks
+(b→c→μ, decays in flight, prompt J/ψ, a bad leg index), and a data file. The
+tests check every candidate's truth label, the derived quantities, cutflow,
+histograms, the datasets' targets/splits/weights, the examination, sample
+filesets from SIDM's real YAMLs, the futures and Dask executors (workers
+without the repository), and the notebook end to end.
+
+## Checks on real files
+
+Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
+`QCD_Pt50To80`, `DYJetsToLL_M50` and `DoubleMuon_2018C`:
+
+- All expected branches present in all four; leg and refitted-track indices
+  in range. No file has `DSAMuon_mass`, and GenPart carries `px, py, pz`
+  (both handled in `schema.py`).
+- The dark photon (pdgId 32) is the direct mother of 99% of gen-matched signal
+  muons.
+- The signal file's Runs tree holds 20 cumulative entries (164, 334, … 3437):
+  their sum is ~10x the events in the file. Normalisation uses the Events
+  genWeight sum; Runs values are cross-checks only.
+- DSA ΔR to the nearest gen muon has no clear plateau: in signal 42 % of DSA
+  legs are within 0.05, 64 % within 0.3; in prompt DY 45 % are beyond 1
+  (fakes, duplicates or cosmics). 0.3 is kept, but it is a soft choice.
+- Signal efficiency (LLP→μμ with a signal candidate) is ≥ 0.9 up to Lxy ≈ 15 cm,
+  ~0.5 at 1 m, < 0.1 beyond 2.5 m; DSA–DSA pairs find only ~20 % even at
+  1–2.5 m (very collimated muons at m = 1.2 GeV), PAT–DSA carries most of the
+  displaced efficiency. A signal decay often has more than one signal
+  candidate (7171 for 3410 decays).
+- About 0.5 kB of skim per candidate: one QCD_Pt50To80 file (19k events) gives
+  31k candidates, ~16 MB. Running every unskimmed background file would give
+  over a TB, so use `--max-files` (or a preselection) for full runs.
+
+Still open:
+- A worker-writable skim destination on coffea-casa (`runner.probe_destination`).
+- Histogram ranges on full samples.
+- Run 3: no LLPNanoAODs yet; era is carried as metadata only.

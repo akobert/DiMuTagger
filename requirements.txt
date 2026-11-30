@@ -1,0 +1,27 @@
+# Local / test environment (Python >= 3.10):
+#   python3 -m pip install -r requirements.txt
+#   python3 -m pip install -e <SIDM checkout>      # or set SIDM_PATH=<SIDM checkout>
+#
+# On coffea-casa use the image's coffea; install only sidm in the notebook pod
+# (pip install git+https://github.com/btcardwell/SIDM.git). See README.md.
+#
+# Tested with coffea 2026.11.0, awkward 2.15.0, uproot 5.7.7, hist 2.12.1,
+# dask/distributed 2026.8.0, dask-awkward 2026.2.1, pandas, pyarrow, pytest
+# (Python 3.10.12).
+
+coffea[dask]
+awkward
+uproot
+hist
+mplhep
+matplotlib
+numpy
+pandas
+pyarrow
+fsspec
+pyyaml
+pytest
+# Imported by sidm's LLPNanoAODSchema. dask-awkward 2026.2.1 declares
+# dask<2025.4 but works with dask 2026.8 for what sidm uses (dask_property);
+# installing it may downgrade dask: reinstall your dask version afterwards.
+dask-awkward

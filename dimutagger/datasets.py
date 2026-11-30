@@ -1,0 +1,277 @@
+"""Per-candidate skims -> training and validation datasets.
+
+Input: ``summary.json`` written next to ``hists.coffea`` by scripts/run.py
+(per-dataset metadata, genWeight sums and skim files). Output, in one
+directory::
+
+    train.parquet, validation.parquet   one row per candidate, all skim columns plus
+                                        target, split, xsec_weight, sample_weight,
+                                        train_weight
+    manifest.json, manifest.md          inputs, config, counts and weight sums
+
+Per dataset (SIDM sample):
+
+1. Read its skim files; apply ``dataset.preselection`` (pandas query strings).
+2. Target: in ``signal`` datasets, labels in ``signal_labels`` -> 1 and labels
+   in ``signal_sample_negatives`` -> 0 (the rest are dropped); in
+   ``background_roles`` datasets every candidate -> 0. Data is never used.
+3. Split by event: ``split_u < split.validation_fraction`` -> validation, else
+   train (all candidates of an event share split_u).
+4. Weights:
+   - ``weight``: genWeight (from the skim)
+   - ``xsec_weight``: lumi * xs / sumw * genWeight, NaN without a cross section
+   - ``sample_weight``: genWeight / its sum over the dataset's rows of the same
+     target and split (each dataset sums to 1)
+   - ``train_weight``: the default training weight from ``dataset.weights``
+     (see config.yaml), with each class summing to 1 per split when
+     ``balance_classes``.
+"""
+
+import fnmatch
+import glob
+import json
+import os
+import subprocess
+import time
+
+import numpy as np
+
+from .config import REPO_DIR
+
+SPLITS = ("train", "validation")
+
+
+def load_summary(path):
+    with open(path) as handle:
+        return json.load(handle)
+
+
+def skim_files(summary, name, skim_dir=None):
+    """Skim files of a dataset: from the summary, or every parquet under skim_dir/<name>/."""
+    if skim_dir:
+        return sorted(glob.glob(os.path.join(skim_dir, name, "**", "*.parquet"), recursive=True))
+    return list(summary["datasets"][name]["skim_files"])
+
+
+def read_parquet(files, columns=None, storage_options=None):
+    import pandas as pd
+
+    frames = [pd.read_parquet(f, columns=columns, storage_options=storage_options or None) for f in files]
+    frames = [f for f in frames if len(f)]
+    if not frames:
+        return None
+    return pd.concat(frames, ignore_index=True)
+
+
+def _group_norm(df, mask, keys):
+    """genWeight / sum(genWeight) within groups of `keys`, for rows in mask (NaN elsewhere)."""
+    out = np.full(len(df), np.nan)
+    sub = df.loc[mask, keys + ["weight"]]
+    if len(sub):
+        sums = sub.groupby(keys)["weight"].transform("sum").to_numpy()
+        vals = sub["weight"].to_numpy(dtype=np.float64)
+        out[np.asarray(mask)] = np.where(sums != 0, vals / np.where(sums != 0, sums, 1), 0.0)
+    return out
+
+
+def _downsample(df, max_rows, seed, name):
+    """Keep at most max_rows rows per split (reproducible); rescale weights to the same totals."""
+    import zlib
+
+    keep = np.ones(len(df), dtype=bool)
+    rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, zlib.crc32(name.encode())])
+    order = rng.random(len(df))
+    scale = np.ones(len(df))
+    for split in SPLITS:
+        idx = np.nonzero((df["split"] == split).to_numpy())[0]
+        if len(idx) <= max_rows:
+            continue
+        chosen = idx[np.argsort(order[idx])[:max_rows]]
+        drop = np.setdiff1d(idx, chosen)
+        keep[drop] = False
+        w = df["weight"].to_numpy(dtype=np.float64)
+        before, after = w[idx].sum(), w[chosen].sum()
+        scale[chosen] = before / after if after != 0 else 1.0
+    return keep, scale
+
+
+def select_dataset(df, meta, sumw, cfg):
+    """Target, split and per-dataset weights for one dataset's candidates.
+
+    Returns (frame with new columns, counts dict). Rows not used are dropped.
+    """
+    ds = cfg["dataset"]
+    counts = {"skim_rows": len(df)}
+    for expr in ds["preselection"]:
+        df = df.query(expr)
+    counts["after_preselection"] = len(df)
+    role = meta.get("role")
+    label = df["label"].astype(str)
+    if role == "signal":
+        sig = label.isin(ds["signal_labels"])
+        neg = label.isin(ds["signal_sample_negatives"])
+        df = df[sig | neg].copy()
+        df["target"] = np.where(sig[sig | neg], 1, 0).astype(np.int8)
+        df["from_signal_sample"] = np.int8(1)
+    elif role in ds["background_roles"]:
+        df = df.copy()
+        df["target"] = np.int8(0)
+        df["from_signal_sample"] = np.int8(0)
+    else:
+        return None, dict(counts, used=0)
+    frac = float(cfg["split"]["validation_fraction"])
+    df["split"] = np.where(df["split_u"].to_numpy() < frac, "validation", "train")
+    xs, lumi = meta.get("xs_pb"), meta.get("lumi_pb")
+    if xs is not None and lumi and sumw > 0:
+        df["xsec_weight"] = df["weight"].to_numpy(dtype=np.float64) * float(xs) * float(lumi) / sumw
+    else:
+        df["xsec_weight"] = np.nan
+    if role != "signal" and ds["max_background_rows_per_dataset"]:
+        keep, scale = _downsample(df, int(ds["max_background_rows_per_dataset"]), cfg["split"]["seed"],
+                                  meta.get("sample", ""))
+        counts["downsampled_away"] = int((~keep).sum())
+        df = df[keep].copy()
+        for col in ("weight", "xsec_weight"):
+            df[col] = df[col].to_numpy(dtype=np.float64) * scale[keep]
+    df["sample_weight"] = _group_norm(df, np.ones(len(df), dtype=bool), ["target", "split"])
+    counts["used"] = len(df)
+    return df, counts
+
+
+def train_weights(df, cfg):
+    """Default training weight (see config.yaml dataset.weights)."""
+    w = cfg["dataset"]["weights"]
+    out = np.zeros(len(df))
+    target = df["target"].to_numpy()
+    from_sig = df["from_signal_sample"].to_numpy() == 1
+    gen_w = df["weight"].to_numpy(dtype=np.float64)
+    sample_w = df["sample_weight"].to_numpy(dtype=np.float64)
+
+    def mode_weight(mode, mask):
+        if mode == "equal":
+            return sample_w[mask]
+        if mode == "xsec":
+            return np.nan_to_num(df["xsec_weight"].to_numpy(dtype=np.float64)[mask], nan=0.0)
+        return gen_w[mask]
+
+    sig = target == 1
+    out[sig] = mode_weight(w["signal"], sig)
+    bkg_phys = (target == 0) & ~from_sig
+    out[bkg_phys] = mode_weight(w["background"], bkg_phys)
+    neg = (target == 0) & from_sig
+    out[neg] = mode_weight("equal" if w["signal"] == "equal" else "unit", neg)
+
+    split = df["split"].to_numpy()
+    frac = float(w["signal_sample_negatives_fraction"])
+    for s in SPLITS:
+        in_s = split == s
+        phys, negs = bkg_phys & in_s, neg & in_s
+        tot_phys, tot_neg = out[phys].sum(), out[negs].sum()
+        if tot_neg > 0 and tot_phys > 0:
+            out[negs] *= frac * tot_phys / ((1.0 - frac) * tot_neg)
+        if w["balance_classes"]:
+            for cls in (sig & in_s, (target == 0) & in_s):
+                tot = out[cls].sum()
+                if tot != 0:
+                    out[cls] /= tot
+    return out
+
+
+def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, storage_options=None, log=print):
+    """Build train/validation parquet files; returns the manifest dict."""
+    import pandas as pd
+
+    names = sorted(summary["datasets"])
+    if datasets:
+        names = [n for n in names if any(fnmatch.fnmatchcase(n, p) for p in datasets)]
+    frames, per_dataset = [], {}
+    for name in names:
+        info = summary["datasets"][name]
+        meta = info["metadata"]
+        files = skim_files(summary, name, skim_dir)
+        if meta.get("role") not in ("signal",) + tuple(cfg["dataset"]["background_roles"]):
+            per_dataset[name] = {"role": meta.get("role"), "skipped": "role not used for training"}
+            continue
+        df = read_parquet(files, columns=columns, storage_options=storage_options) if files else None
+        if df is None:
+            per_dataset[name] = {"role": meta.get("role"), "skipped": "no skim rows", "files": len(files)}
+            log("  %-50s no skim rows" % name)
+            continue
+        df, counts = select_dataset(df, meta, float(info["sumw"]), cfg)
+        per_dataset[name] = dict(counts, role=meta.get("role"), files=len(files), sumw=float(info["sumw"]),
+                                 xs_pb=meta.get("xs_pb"))
+        log("  %-50s %8d skim rows -> %8d used" % (name, counts["skim_rows"], counts.get("used", 0)))
+        if df is not None and len(df):
+            frames.append(df)
+    if not frames:
+        raise RuntimeError("no candidates selected: check the skims, roles and dataset.preselection")
+    full = pd.concat(frames, ignore_index=True)
+    full["train_weight"] = train_weights(full, cfg)
+
+    os.makedirs(outdir, exist_ok=True)
+    outputs = {}
+    for split in SPLITS:
+        part = full[full["split"] == split].reset_index(drop=True)
+        path = os.path.join(outdir, "%s.parquet" % split)
+        part.to_parquet(path, index=False)
+        outputs[split] = path
+    manifest = {
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "dimutagger_commit": git_commit(REPO_DIR),
+        "inputs": {"tag": summary.get("tag"), "skim_dir": skim_dir, "versions": summary.get("versions")},
+        "config": {"dataset": cfg["dataset"], "split": cfg["split"]},
+        "outputs": outputs,
+        "datasets": per_dataset,
+        "counts": counts_table(full),
+    }
+    with open(os.path.join(outdir, "manifest.json"), "w") as handle:
+        json.dump(manifest, handle, indent=1, sort_keys=True, default=str)
+    with open(os.path.join(outdir, "manifest.md"), "w") as handle:
+        handle.write(manifest_markdown(manifest))
+    return manifest
+
+
+def counts_table(df):
+    """Rows and weight sums per split x target x pair_type x sample x label."""
+    keys = ["split", "target", "pair_type", "sample", "label"]
+    g = df.groupby(keys, observed=True)
+    table = g.agg(rows=("weight", "size"), weight=("weight", "sum"), train_weight=("train_weight", "sum"))
+    return [dict(zip(keys, idx), **{k: (float(v) if k != "rows" else int(v)) for k, v in row.items()})
+            for idx, row in table.iterrows()]
+
+
+def manifest_markdown(manifest):
+    from .plotting import markdown_table
+
+    lines = ["# Training / validation datasets", "",
+             "Created %s from tag `%s` (DiMuTagger %s). Config: preselection %s, validation fraction %s." % (
+                 manifest["created_utc"], manifest["inputs"].get("tag"), manifest["dimutagger_commit"],
+                 manifest["config"]["dataset"]["preselection"] or "none",
+                 manifest["config"]["split"]["validation_fraction"]), ""]
+    rows = manifest["counts"]
+    summary = {}
+    for r in rows:
+        key = (r["split"], r["target"], r["pair_type"])
+        s = summary.setdefault(key, {"split": r["split"], "target": r["target"], "pair_type": r["pair_type"],
+                                     "rows": 0, "train_weight": 0.0})
+        s["rows"] += r["rows"]
+        s["train_weight"] += r["train_weight"]
+    lines += ["## By split, target and pair type", "",
+              markdown_table(["split", "target", "pair_type", "rows", "train_weight"],
+                             [summary[k] for k in sorted(summary)]), ""]
+    ds_rows = []
+    for name, info in sorted(manifest["datasets"].items()):
+        ds_rows.append({"dataset": name, "role": info.get("role", ""), "files": info.get("files", 0),
+                        "skim_rows": info.get("skim_rows", 0), "after_preselection": info.get("after_preselection", 0),
+                        "used": info.get("used", 0), "note": info.get("skipped", "")})
+    lines += ["## By dataset", "", markdown_table(["dataset", "role", "files", "skim_rows", "after_preselection",
+                                                   "used", "note"], ds_rows)]
+    return "\n".join(lines) + "\n"
+
+
+def git_commit(path):
+    res = subprocess.run(["git", "-C", path, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    dirty = subprocess.run(["git", "-C", path, "status", "--porcelain"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return "unknown"
+    return res.stdout.strip() + ("-dirty" if dirty.stdout.strip() else "")

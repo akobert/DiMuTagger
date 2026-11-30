@@ -1,0 +1,199 @@
+"""End to end: synthetic LLPNanoAOD -> scripts/run.py -> hists, cutflow, skims -> plot.py."""
+
+import glob
+import os
+
+import awkward as ak
+import hist
+import numpy as np
+import pytest
+
+import synthetic
+from conftest import run_script
+
+SIG, BKG, DATA = (synthetic.FILES[k]["sample"] for k in ("signal", "background", "data"))
+FIRST_EVENT = {"signal": 1000, "background": 2000, "data": 3000}
+
+
+def _skim(run, key):
+    files = sorted(glob.glob(os.path.join(str(run["skims"]), synthetic.FILES[key]["sample"], "*.parquet")))
+    assert files, "no parquet files for %s" % key
+    table = ak.concatenate([ak.from_parquet(f) for f in files])
+    order = np.lexsort((ak.to_numpy(table.cand_index), ak.to_numpy(table.pair_type), ak.to_numpy(table.event)))
+    return table[order], files
+
+
+def _row(table, event, pair_type, cand_index):
+    sel = (table.event == event) & (table.pair_type == pair_type) & (table.cand_index == cand_index)
+    assert ak.sum(sel) == 1
+    return table[sel][0]
+
+
+def test_output_layout(iterative_run):
+    rec = iterative_run["record"]
+    assert set(rec["output"]) == {SIG, BKG, DATA}
+    assert rec["metadata"][SIG]["role"] == "signal"
+    assert rec["metadata"][BKG]["xs_pb"] == pytest.approx(378300.0)
+    assert iterative_run["summary"].exists()
+
+
+def test_sumw_and_cutflow(iterative_run):
+    out = iterative_run["record"]["output"]
+    assert out[SIG]["sumw"] == pytest.approx(3.0)       # 2 + 2 - 1, events in the file
+    assert out[BKG]["sumw"] == pytest.approx(4.0)       # events in the file ...
+    assert out[BKG]["sumw_runs"] == pytest.approx(8.0)  # ... the Runs tree only as a cross-check
+    assert out[DATA]["sumw"] == pytest.approx(1.0)
+    sig, bkg, data = (out[k]["cutflow"] for k in (SIG, BKG, DATA))
+    assert (sig["events"], sig["events_with_candidate"], sig["candidates"], sig["candidates_used"]) == (3, 2, 8, 8)
+    assert (sig["candidates_pat_pat"], sig["candidates_pat_dsa"], sig["candidates_dsa_dsa"]) == (2, 4, 2)
+    assert (sig["cat_signal"], sig["cat_llp_partial"], sig["cat_other"], sig["cat_prompt"], sig["cat_unmatched"]) \
+        == (2, 3, 1, 1, 1)
+    assert (sig["legs"], sig["legs_muon"], sig["legs_dsa"], sig["legs_gen_matched"], sig["legs_dsa_gen_matched"]) \
+        == (8, 4, 4, 7, 3)
+    assert (sig["llp_to_mumu"], sig["llp_to_mumu_found"]) == (2, 2)
+    assert sig["candidates_momenta_at_vertex"] == 8
+    assert bkg["runs_genEventCount"] == 4 and sig["runs_genEventCount"] == 0
+    assert (bkg["candidates"], bkg["candidates_bad_leg_index"], bkg["candidates_used"]) == (5, 1, 4)
+    assert (bkg["cat_heavy_flavour"], bkg["cat_prompt"], bkg["cat_other"]) == (2, 1, 1)
+    assert bkg["candidates_momenta_at_vertex"] == 0
+    assert data["cat_data"] == 1 and data["skim_rows"] == 1
+
+
+def test_missing_branches_reported(iterative_run):
+    out = iterative_run["record"]["output"]
+    assert out[SIG]["missing"] == set()
+    missing = out[BKG]["missing"]
+    assert "PatMuonVertexRefittedTracks" in missing
+    assert "PatMuonVertex_hitsInFrontOfVert1" in missing
+    assert "PatMuonVertex_vx" not in missing
+
+
+@pytest.mark.parametrize("key", ["signal", "background", "data"])
+def test_truth_labels_in_skim(iterative_run, key):
+    table, _ = _skim(iterative_run, key)
+    got = sorted((int(e) - FIRST_EVENT[key], int(p), int(c), str(lab))
+                 for e, p, c, lab in zip(table.event, table.pair_type, table.cand_index, table.label))
+    assert got == sorted(synthetic.EXPECTED[key])
+
+
+def test_derived_quantities(iterative_run):
+    table, files = _skim(iterative_run, "signal")
+    assert len(files) == 1                       # 2 chunks; the second (event 2) has no candidates
+    pp = _row(table, 1000, 0, 0)
+    e = np.sqrt(100.0 + 0.1056583755 ** 2)
+    assert pp.mass == pytest.approx(np.sqrt(4 * e * e - 200.0), rel=1e-6)
+    assert pp.pt == pytest.approx(np.sqrt(200.0))
+    assert pp.lxy_bs == pytest.approx(5.0, rel=1e-5)
+    assert pp.vxy == pytest.approx(np.hypot(3.1, 3.95), rel=1e-5)    # stored, from the origin
+    assert pp.cos_alpha_xy == pytest.approx(70.0 / (5.0 * np.sqrt(200.0)), rel=1e-5)
+    assert pp.charge == 0 and pp.momenta_at_vertex == 1
+    assert pp.gen_lxy == pytest.approx(5.0, rel=1e-5)
+    assert pp.mu1_gen_llp_pdg == 32 and pp.mu2_gen_llp_pdg == 32
+    assert pp.mu1_kind == 0 and pp.mu2_kind == 0 and pp.mu2_idx == 1
+    assert pp.HLT_DoubleL2Mu23NoVtx_2Cha == 1 and pp.HLT_DoubleL2Mu23NoVtx_2Cha_CosmicSeed == 0
+    assert pp.HLT_DoubleL2Mu25NoVtx_2Cha_CosmicSeed_Eta2p4 == -1 and pp.trigger_any == 1
+    assert np.isnan(pp.shared_segments)
+    dd = _row(table, 1000, 2, 1)
+    assert dd.label == "signal"
+    assert dd.lxy_bs == pytest.approx(200.0, rel=1e-5) and dd.gen_lxy == pytest.approx(200.0, rel=1e-5)
+    assert dd.mu1_kind == 1 and dd.mu1_gen_dr < 0.05 and dd.mu1_gen_matched
+    assert dd.dsa_common_pat == 0
+    dup = _row(table, 1000, 1, 0)                 # Muon 0 paired with its own DSA copy
+    assert dup.label == "other" and dup.gen_same_muon
+    assert dup.shared_segments == 10 and dup.shared_segments_frac == pytest.approx(10 / 12)
+    assert _row(table, 1000, 1, 1).shared_segments == 0
+    assert np.isnan(dup.mu2_dxyErr) and dup.mu2_nSegments == 12      # Muon-only / DSA-only columns
+    assert np.isnan(dup.mu1_nSegments) and dup.mu1_trkNumPixelHits == 4
+    u = ak.to_numpy(table.split_u)
+    assert np.all((u >= 0) & (u < 1))
+    assert len(set(ak.to_numpy(table.split_u[table.event == 1000]))) == 1    # one value per event
+    for col in ("process", "role", "sample", "group", "era", "dataset", "weight", "label_code"):
+        assert col in table.fields
+
+
+def test_v1_fallback(iterative_run):
+    table, _ = _skim(iterative_run, "background")
+    row = _row(table, 2000, 0, 0)
+    assert row.momenta_at_vertex == 0 and np.isfinite(row.mass) and row.mass > 0
+    assert np.isnan(row.hitsInFrontOfVert1) and np.isnan(row.mu1_refit_pt)
+    assert row.label == "heavy_flavour"
+    dsa = _row(table, 2002, 2, 0)
+    assert np.isnan(dsa.lxy_cp)                  # dcaStatus 0: no crossing point
+
+
+def test_histogram_contents(iterative_run):
+    h = iterative_run["record"]["output"][SIG]["hists"]
+    mass = h["mass"]
+    assert mass[{"category": "signal"}].values().sum() == pytest.approx(4.0)      # 2 candidates x weight 2
+    assert mass[{"category": "signal", "pair_type": hist.loc(0)}].values().sum() == pytest.approx(2.0)
+    assert mass[{"category": "signal", "pair_type": hist.loc(2)}].values().sum() == pytest.approx(2.0)
+    assert mass[{"category": "llp_partial", "pair_type": hist.loc(1)}].values().sum() == pytest.approx(4.0)
+    assert h["charge"][{"category": "signal", "pair_type": hist.loc(0), "charge": hist.loc(0)}].value \
+        == pytest.approx(2.0)
+    assert h["leg_pt"][{"category": "signal"}].values().sum() == pytest.approx(8.0)
+    res = h["lxy_residual"][{"method": "fit"}].project("residual")
+    assert res.values().sum() == pytest.approx(4.0)
+    assert res.values()[99:101].sum() == pytest.approx(4.0)   # |reco - true| < 0.1 cm (float32 rounding)
+    assert h["llp_den"].values().sum() == pytest.approx(4.0)
+    num = h["llp_num"]
+    assert num[{"found": "any"}].values().sum() == pytest.approx(4.0)
+    assert num[{"found": "pat_pat"}].values().sum() == pytest.approx(2.0)
+    assert num[{"found": "dsa_dsa"}].values().sum() == pytest.approx(2.0)
+    assert num[{"found": "pat_dsa"}].values().sum() == pytest.approx(0.0)
+    assert h["dsa_gen_dr"].values(flow=True).sum() == 4
+    assert h["n_candidates"][{"pair_type": hist.loc(1)}].values().sum() == 3     # one entry per event
+
+
+def test_ancestor_histograms(iterative_run):
+    h = iterative_run["record"]["output"][SIG]["hists"]
+    counts = dict(zip((int(p) for p in h["ancestor_pdgid"].axes[0]), h["ancestor_pdgid"].values()))
+    assert counts[32] == 5 and counts[35] == 5 and counts[23] == 2
+    mothers = dict(zip((int(p) for p in h["mother_pdgid"].axes[0]), h["mother_pdgid"].values()))
+    assert mothers == {32: 5, 23: 2}
+
+
+def test_selection_options(synthetic_fileset, tmp_path):
+    out = tmp_path / "h.coffea"
+    run_script("run.py", "--fileset", synthetic_fileset, "--role", "background", "--maxchunks", 1,
+               "--chunksize", 2, "--output", out)
+    from coffea.util import load
+
+    rec = load(str(out))
+    assert set(rec["output"]) == {BKG}
+    assert rec["output"][BKG]["nevents"] == 2
+    assert rec["skim_dest"] is None
+
+
+def test_plot(iterative_run):
+    plotdir = iterative_run["dir"] / "plotout"
+    log = run_script("plot.py", iterative_run["hists_path"], "--outdir", plotdir)
+    assert "WARNING" not in log
+    for pair in ("all", "pat_pat", "pat_dsa", "dsa_dsa"):
+        assert (plotdir / "plots" / "2018" / pair / "lxy.png").stat().st_size > 10_000
+    assert (plotdir / "plots" / "2018" / "pat_pat" / "lxy_residual.png").exists()
+    assert not (plotdir / "plots" / "2018" / "pat_dsa" / "lxy_residual.png").exists()   # no signal pat_dsa
+    assert (plotdir / "plots" / "2018" / "llp_efficiency.png").exists()
+    assert not (plotdir / "plots" / "all").exists()                                     # one era only
+    cutflow = (plotdir / "cutflow.md").read_text()
+    assert SIG in cutflow and "Branches missing" in cutflow and "PatMuonVertexRefittedTracks" in cutflow
+    ancestors = (plotdir / "ancestors.md").read_text()
+    assert "| 32 |" in ancestors and "**LLP**" in ancestors
+
+
+def test_inspect_file(synthetic_fileset, tmp_path):
+    directory = os.path.dirname(synthetic_fileset)
+    import subprocess
+    import sys
+
+    from conftest import REPO
+
+    cmd = [sys.executable, os.path.join(REPO, "scripts", "inspect_file.py"), os.path.join(directory, "signal.root"),
+           os.path.join(directory, "background.root"), "--json", str(tmp_path / "r.json")]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    assert proc.returncode == 1, proc.stdout          # the background file has a bad leg index
+    import json
+
+    reports = json.loads((tmp_path / "r.json").read_text())
+    assert reports[0]["problems"] == [] and "v2" in reports[0]["version_guess"]
+    assert reports[1]["problems"] == ["PatMuonVertex: 1 bad_leg2"] and "v1" in reports[1]["version_guess"]
+    assert "hitsInFrontOfVert1" in reports[1]["collections"]["PatMuonVertex"]["missing"]

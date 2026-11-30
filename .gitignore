@@ -1,0 +1,11 @@
+# local example LLPNanoAOD files (copied from EOS, never committed)
+examples/
+outputs/
+datasets/
+*.root
+*.parquet
+*.coffea
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/

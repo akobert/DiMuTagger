@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dimutagger"
+version = "0.1.0"
+description = "Displaced di-muon tagger studies on LLPNanoAOD (coffea, built on the sidm package)"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+packages = ["dimutagger"]

@@ -1,0 +1,96 @@
+# DiMuTagger analysis configuration.
+# Loaded by dimutagger.config.load_config (scripts/*.py --config).
+
+truth:
+  # Long-lived particle pdgIds (sign ignored), by process. Truth labelling uses
+  # the union of all lists for every dataset.
+  #
+  # SIDM signal: bound state (pdgId 35, decays promptly) -> 2 dark photons
+  # (pdgId 32), each dark photon -> mu mu or e e. The dark photon is the LLP.
+  # Same pdgIds as sidm/definitions/objects.py (genAs = pdgId 32, genBSs = 35).
+  llp_pdgids:
+    sidm_4mu: [32]
+    sidm_2mu2e: [32]
+
+  # Maximum number of mother steps walked up from each gen-matched muon.
+  # Also bounds the walk on the self-referential GenPart entries SIDM found in
+  # some files (sidm/tools/gen.py); self-mothers are cut before the walk.
+  max_depth: 32
+
+  # CMSSW's isPrompt is false for muons from any hadron decay, including
+  # prompt J/psi and Upsilon. If true, a muon whose ancestors include a
+  # quarkonium but no open b/c hadron and no LLP also counts as prompt.
+  prompt_quarkonia: true
+
+  # Displaced standalone (DSAMuon) legs have no genPartIdx in LLPNanoAOD, so
+  # they are matched to the nearest final-state gen muon (|pdgId| 13,
+  # status 1) in Delta R. Standard Muon legs use NanoAOD's Muon_genPartIdx.
+  dsa_match:
+    max_dr: 0.3
+    # Require the DSA charge to equal the gen muon charge. Off by default:
+    # DSA charge mis-measurement at high pT would otherwise drop real matches.
+    same_charge: false
+
+event:
+  # HLT paths copied into the skims as HLT_<path> (1/0; -1 if the file lacks
+  # the branch), plus trigger_any = their OR. Default: the 2018 displaced
+  # dimuon OR of SIDM's trigger cut (sidm/definitions/cuts.py).
+  hlt_paths:
+    - DoubleL2Mu23NoVtx_2Cha
+    - DoubleL2Mu23NoVtx_2Cha_CosmicSeed
+    - DoubleL2Mu25NoVtx_2Cha_Eta2p4
+    - DoubleL2Mu25NoVtx_2Cha_CosmicSeed_Eta2p4
+
+split:
+  # Each event gets a fixed pseudo-random number in [0, 1) from a hash of
+  # (run, luminosityBlock, event, seed): `split_u` in the skims. All
+  # candidates of an event therefore land in the same split.
+  # build_datasets.py puts split_u < validation_fraction in validation and the
+  # rest in training (k-fold later: fold = floor(split_u * k)).
+  seed: 20261130
+  validation_fraction: 0.3
+
+skim:
+  # fsspec URL or local path for the per-candidate parquet skims, one file per
+  # chunk under <dest>/<dataset>/. null disables skims. scripts/run.py
+  # --skim-dest overrides this.
+  dest: null
+  # Passed to fsspec (e.g. credentials for s3://, or {} for local / root://).
+  storage_options: {}
+
+dataset:
+  # scripts/build_datasets.py: skims -> train.parquet / validation.parquet.
+  # Candidate preselection: pandas DataFrame.query expressions on skim columns,
+  # all ANDed. Empty = keep every candidate. Example:
+  #   - "isValid > 0"
+  #   - "charge == 0"
+  #   - "lxy_bs_sig > 1"
+  preselection: []
+  # Which candidates are training signal (target 1): truth labels, only from
+  # datasets with role "signal".
+  signal_labels: [signal]
+  # Non-signal candidates in signal datasets used as background (target 0).
+  # llp_partial (two real displaced muons from different dark photons) are
+  # hard negatives. [] uses background datasets only.
+  signal_sample_negatives: [llp_partial, heavy_flavour, prompt, unmatched, other]
+  # Roles whose candidates are background (target 0), all labels.
+  background_roles: [background]
+  weights:
+    # signal: each signal dataset gets the same total weight (equal), or
+    #         genWeight only (unit).
+    signal: equal
+    # background: lumi*xs/sumw*genWeight from sidm's cross_sections.yaml and
+    #             run_periods.yaml (xsec), each dataset the same total
+    #             (equal), or genWeight only (unit).
+    background: xsec
+    # Share of the background class's total weight given to the non-signal
+    # candidates from signal samples (signal_sample_negatives), within each
+    # split. They are weighted per signal dataset like the signal (equal or
+    # unit) before this scaling. Ignored if there are none.
+    signal_sample_negatives_fraction: 0.25
+    # Scale so that signal and background each sum to 1 in each split.
+    balance_classes: true
+  # Optional cap on background candidates per dataset per split (random but
+  # reproducible, by split_u); null = keep all. Weights are rescaled so the
+  # dataset total is unchanged.
+  max_background_rows_per_dataset: null

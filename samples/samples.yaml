@@ -1,0 +1,100 @@
+# Samples DiMuTagger reads. Nothing here points at files directly: each group
+# names a SIDM location YAML (sidm/configs/ntuples/<location_cfg>) and the
+# SIDM sample names to take from it, so file lists, census vetoes, cross
+# sections (sidm/configs/cross_sections.yaml) and luminosity
+# (sidm/configs/run_periods.yaml) all come from the sidm package.
+#
+# Dataset names in the fileset are the SIDM sample names (sidm.tools.utilities
+# get_xs looks them up by that name).
+#
+# Fields per group:
+#   role           signal | background | data
+#   process        short process label (truth.llp_pdgids is keyed by it)
+#   location_cfg   file under sidm/configs/ntuples/
+#   ntuple_version top-level key in that file
+#   era            label written to the outputs; also the sidm "year" key
+#   samples        list of fnmatch patterns on SIDM sample names
+#   enabled        false: only used with --groups <name>
+#   census_skip    optional sidm census skip list (sidm/configs/census/)
+#
+# Only 2018 LLPNanoAODs exist so far (all produced with LLPNanoAOD in
+# CMSSW_10_6). Run 3 groups go here once those files exist.
+
+groups:
+  sidm_4mu:
+    role: signal
+    process: sidm_4mu
+    location_cfg: signal_4mu_v10.yaml
+    ntuple_version: llpNanoAOD_v2
+    era: "2018"
+    samples: ["4Mu_*"]
+    enabled: true
+
+  sidm_2mu2e:
+    role: signal
+    process: sidm_2mu2e
+    location_cfg: signal_2mu2e_v10.yaml
+    ntuple_version: llpNanoAOD_v2
+    era: "2018"
+    samples: ["2Mu2E_*"]
+    enabled: true
+
+  # Unskimmed backgrounds (llpNanoAOD_v2 key of backgrounds.yaml), so the SIDM
+  # analysis skim cannot bias the candidates.
+  qcd_muenriched:
+    role: background
+    process: qcd_muenriched
+    location_cfg: backgrounds.yaml
+    ntuple_version: llpNanoAOD_v2
+    era: "2018"
+    samples: ["QCD_Pt*"]
+    enabled: true
+
+  ttbar:
+    role: background
+    process: ttbar
+    location_cfg: backgrounds.yaml
+    ntuple_version: llpNanoAOD_v2
+    era: "2018"
+    samples: ["TTJets"]
+    enabled: true
+
+  # DYJetsToMuMu (powheg MiNNLO) by default. DYJetsToLL overlaps it (same
+  # process, all lepton flavours, LLPnanoAODv1 files); enable one or the other
+  # when weighting by cross section, never both.
+  drell_yan:
+    role: background
+    process: drell_yan
+    location_cfg: backgrounds.yaml
+    ntuple_version: llpNanoAOD_v2
+    era: "2018"
+    samples: ["DYJetsToMuMu_M10to50", "DYJetsToMuMu_M50"]
+    enabled: true
+
+  drell_yan_ll:
+    role: background
+    process: drell_yan
+    location_cfg: backgrounds.yaml
+    ntuple_version: llpNanoAOD_v2
+    era: "2018"
+    samples: ["DYJetsToLL_M10to50", "DYJetsToLL_M50"]
+    enabled: false
+
+  diboson:
+    role: background
+    process: diboson
+    location_cfg: backgrounds.yaml
+    ntuple_version: llpNanoAOD_v2
+    era: "2018"
+    samples: ["WW", "WZ", "ZZ"]
+    enabled: true
+
+  # Data: for data/MC checks only, never training.
+  data_2018:
+    role: data
+    process: data
+    location_cfg: data.yaml
+    ntuple_version: llpNanoAOD_v2
+    era: "2018"
+    samples: ["DoubleMuon_2018C"]
+    enabled: false
