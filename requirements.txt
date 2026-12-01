@@ -2,8 +2,9 @@
 #   python3 -m pip install -r requirements.txt
 #   python3 -m pip install -e <SIDM checkout>      # or set SIDM_PATH=<SIDM checkout>
 #
-# On coffea-casa use the image's coffea; install only sidm in the notebook pod
-# (pip install git+https://github.com/btcardwell/SIDM.git). See README.md.
+# On coffea-casa use the image's coffea; install only sidm in the notebook pod,
+# with --user so it survives server restarts
+# (pip install --user git+https://github.com/btcardwell/SIDM.git). See README.md.
 #
 # Tested with coffea 2026.11.0, awkward 2.15.0, uproot 5.7.7, hist 2.12.1,
 # dask/distributed 2026.8.0, dask-awkward 2026.2.1, pandas, pyarrow, pytest

@@ -77,9 +77,14 @@ Branches a file lacks become NaN and are listed under "Branches missing" in
 
 ## Install
 
-**coffea-casa.** Clone DiMuTagger, then install sidm in the notebook pod
-(`pip install git+https://github.com/btcardwell/SIDM.git`, or clone SIDM and run
-its `setup.sh`). Use the image's coffea. The Dask workers get sidm from
+**coffea-casa.** Clone DiMuTagger, then install sidm in the notebook pod with
+`--user`, and restart the kernel:
+`pip install --user git+https://github.com/btcardwell/SIDM.git` (or clone SIDM
+into your home and `pip install --user -e <SIDM clone>`). `--user` puts it in
+`~/.local`, inside your home directory, which survives server restarts; a plain
+`pip install` goes into the image and is gone after a restart. SIDM's
+`setup.py` declares no dependencies, so this installs nothing else: use the
+image's coffea. The Dask workers get sidm from
 `sidm.tools.scaleout.make_dask_client` (pip install from GitHub) and DiMuTagger
 as a zip uploaded by `runner.ship_package_to_workers`.
 

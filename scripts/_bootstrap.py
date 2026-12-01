@@ -1,6 +1,6 @@
 """Put the repository (and $SIDM_PATH, if set) on sys.path for the scripts.
 
-sidm is normally pip-installed (coffea-casa: `pip install git+https://github.com/btcardwell/SIDM.git`;
+sidm is normally pip-installed (coffea-casa: `pip install --user git+https://github.com/btcardwell/SIDM.git`;
 locally: `pip install -e <SIDM checkout>`). Without an install, point SIDM_PATH at a SIDM checkout.
 """
 
