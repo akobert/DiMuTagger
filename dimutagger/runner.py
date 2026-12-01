@@ -230,12 +230,23 @@ def probe_destination(dest, storage_options=None, client=None, token_file=None):
 
 
 def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None,
-        skipbadfiles=False, savemetrics=True):
-    """Run the processor; return {"output", "metrics"}."""
+        skipbadfiles=False, savemetrics=True, progress="auto"):
+    """Run the processor; return {"output", "metrics"}.
+
+    `progress`, for the Dask executor: "line" shows only the current stage on
+    one line, replaced in place (``progress.one_line``); "rich" keeps coffea's
+    bars; "auto" (default) is "line" in a Jupyter notebook, where coffea's bars
+    stack up and jump, and "rich" elsewhere.
+    """
+    import contextlib
+
     from coffea import processor
 
+    from .progress import in_kernel, one_line
     from .schema import DiMuSchema
 
+    if progress not in ("auto", "line", "rich"):
+        raise ValueError("progress must be 'auto', 'line' or 'rich', not %r" % (progress,))
     runner = processor.Runner(
         executor=executor,
         schema=DiMuSchema,
@@ -244,7 +255,9 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
         skipbadfiles=skipbadfiles,
         savemetrics=savemetrics,
     )
-    result = runner(fileset, processor_instance=processor_instance)
+    line = progress == "line" or (progress == "auto" and in_kernel())
+    with one_line() if line else contextlib.nullcontext():
+        result = runner(fileset, processor_instance=processor_instance)
     if savemetrics:
         output, metrics = result
     else:

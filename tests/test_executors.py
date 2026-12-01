@@ -50,10 +50,10 @@ def _hide_package():
     return importlib.util.find_spec("dimutagger") is not None
 
 
-def _run(fileset_path, executor, skim_dest):
+def _run(fileset_path, executor, skim_dest, **kwargs):
     fileset = runner.load_fileset(fileset_path)
     proc = DiMuProcessor(load_config(), skim_dest=str(skim_dest))
-    return runner.run(fileset, proc, executor, chunksize=2)["output"]
+    return runner.run(fileset, proc, executor, chunksize=2, **kwargs)["output"]
 
 
 def test_futures_matches_iterative(synthetic_fileset, iterative_run, tmp_path):
@@ -65,14 +65,24 @@ def test_futures_matches_iterative(synthetic_fileset, iterative_run, tmp_path):
             assert _same_hist(h, ref[name]["hists"][hname]), hname
 
 
-def test_dask_local_cluster(synthetic_fileset, iterative_run, tmp_path):
+def test_dask_local_cluster(synthetic_fileset, iterative_run, tmp_path, capsys):
     distributed = pytest.importorskip("distributed")
+    from coffea.processor import _dask
+
+    original_progress = _dask.progress
     with distributed.LocalCluster(n_workers=2, threads_per_worker=1, processes=True,
                                   dashboard_address=None) as cluster, distributed.Client(cluster) as client:
         assert not any(client.run(_hide_package).values())
         assert runner.ship_packages_to_scheduler(client) == []    # in-process scheduler: left alone
-        out = _run(synthetic_fileset, runner.make_executor("dask", client=client), tmp_path / "skims")
+        out = _run(synthetic_fileset, runner.make_executor("dask", client=client), tmp_path / "skims",
+                   progress="line")
     assert _cutflows(out) == _cutflows(iterative_run["record"]["output"])
+    # One line, rewritten with \r, ending with the last stage. (Preprocessing may not show:
+    # coffea caches file metadata, so it is skipped after an earlier test read the same files.)
+    printed = capsys.readouterr().out
+    assert printed.endswith("\n") and printed.count("\n") == 1
+    assert printed.split("\r")[-1].startswith("Processing done: ")
+    assert _dask.progress is original_progress
     written = set().union(*(o["skim_files"] for o in out.values()))
     assert written and all(os.path.exists(p.replace("file://", "")) for p in written)
     assert len(glob.glob(str(tmp_path / "skims" / "**" / "*.parquet"), recursive=True)) == len(written)

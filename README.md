@@ -30,6 +30,7 @@ dimutagger/
   truth.py                gen-ancestry walk, DSA Delta R matching, truth labels
   processor.py            DiMuProcessor: histograms, cutflow, per-candidate parquet skims
   runner.py               executors (coffea-casa Dask via sidm), run/save helpers
+  progress.py             one-line Dask progress (in notebooks, instead of coffea's stacking bars)
   storage.py              skim files: fsspec paths, or root:// on CERN EOS with an EOS token
   plotting.py             shape plots, signal efficiency, cutflow and ancestor tables
   datasets.py             skims -> train.parquet / validation.parquet
@@ -254,7 +255,8 @@ its own DSA copy), an LLPnanoAODv1-like QCD file without refitted tracks
 tests check every candidate's truth label, the derived quantities, cutflow,
 histograms, the datasets' targets/splits/weights, the examination, sample
 filesets from SIDM's real YAMLs, the futures and Dask executors (workers
-without the repository, and a scheduler process without dimutagger or sidm), skims written to and read back from a fake EOS area
+without the repository, and a scheduler process without dimutagger or sidm), the
+one-line Dask progress, skims written to and read back from a fake EOS area
 through a fake XRootD client (the token never saved), and the notebook end to end.
 
 ## Checks on real files
