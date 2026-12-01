@@ -17,7 +17,7 @@ DEFAULTS = {
     },
     "event": {"hlt_paths": []},
     "split": {"seed": 0, "validation_fraction": 0.3},
-    "skim": {"dest": None, "storage_options": {}},
+    "skim": {"dest": None, "storage_options": {}, "token_file": None},
     "dataset": {
         "preselection": [],
         "signal_labels": ["signal"],
@@ -73,6 +73,8 @@ def validate(cfg):
         raise ValueError("split.validation_fraction must be in [0, 1)")
     if not isinstance(cfg["skim"]["storage_options"], dict):
         raise ValueError("skim.storage_options must be a mapping")
+    if cfg["skim"]["token_file"] is not None and not isinstance(cfg["skim"]["token_file"], str):
+        raise ValueError("skim.token_file must be a path (the file holding an EOS token) or null")
     ds = cfg["dataset"]
     if not isinstance(ds["preselection"], (list, tuple)):
         raise ValueError("dataset.preselection must be a list of expressions")

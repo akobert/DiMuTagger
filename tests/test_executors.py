@@ -68,5 +68,5 @@ def test_dask_local_cluster(synthetic_fileset, iterative_run, tmp_path):
 
 
 def test_probe_destination(tmp_path):
-    host, rows = runner.probe_destination(str(tmp_path / "probe"))
+    host, rows, cleaned = runner.probe_destination(str(tmp_path / "probe"))
     assert rows == 3 and not list((tmp_path / "probe").iterdir())

@@ -36,6 +36,7 @@ import time
 
 import numpy as np
 
+from . import storage
 from .config import REPO_DIR
 
 SPLITS = ("train", "validation")
@@ -53,10 +54,11 @@ def skim_files(summary, name, skim_dir=None):
     return list(summary["datasets"][name]["skim_files"])
 
 
-def read_parquet(files, columns=None, storage_options=None):
+def read_parquet(files, columns=None, storage_options=None, token=None):
+    """Concatenated skim files (None if all are empty); `token`: EOS token for root:// files."""
     import pandas as pd
 
-    frames = [pd.read_parquet(f, columns=columns, storage_options=storage_options or None) for f in files]
+    frames = [storage.read_parquet(f, columns=columns, storage_options=storage_options, token=token) for f in files]
     frames = [f for f in frames if len(f)]
     if not frames:
         return None
@@ -177,9 +179,17 @@ def train_weights(df, cfg):
     return out
 
 
-def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, storage_options=None, log=print):
-    """Build train/validation parquet files; returns the manifest dict."""
+def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, storage_options=None, token_file=None,
+          log=print):
+    """Build train/validation parquet files; returns the manifest dict.
+
+    `token_file`: file holding the EOS token for skims on a root:// EOS area
+    (default ``cfg["skim"]["token_file"]``; not used with `skim_dir`).
+    """
     import pandas as pd
+
+    token_file = token_file if token_file is not None else cfg["skim"].get("token_file")
+    token = storage.read_token(token_file) if (token_file and not skim_dir) else None
 
     names = sorted(summary["datasets"])
     if datasets:
@@ -192,7 +202,7 @@ def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, stor
         if meta.get("role") not in ("signal",) + tuple(cfg["dataset"]["background_roles"]):
             per_dataset[name] = {"role": meta.get("role"), "skipped": "role not used for training"}
             continue
-        df = read_parquet(files, columns=columns, storage_options=storage_options) if files else None
+        df = read_parquet(files, columns=columns, storage_options=storage_options, token=token) if files else None
         if df is None:
             per_dataset[name] = {"role": meta.get("role"), "skipped": "no skim rows", "files": len(files)}
             log("  %-50s no skim rows" % name)

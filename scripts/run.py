@@ -4,13 +4,15 @@
     # quick local check: one chunk per dataset
     python3 scripts/run.py --fileset filesets/test.json --maxchunks 1
 
-    # coffea-casa, Dask scheduler at tls://localhost:8786, with skims
+    # coffea-casa, Dask scheduler at tls://localhost:8786, skims on CERN EOS
     python3 scripts/run.py --fileset filesets/v1.json --executor dask \\
-        --skim-dest root://<writable endpoint>//store/user/<you>/DiMuSkims/v1
+        --skim-dest root://eosuser.cern.ch//eos/user/<i>/<user>/DiMuSkims/v1 \\
+        --skim-token-file ~/.eos_dimuskims_token
 
 <tag> is the fileset file name without .json, unless --tag is given. Skims are
 written only with --skim-dest (or skim.dest in the config); Dask workers write
-them, so the destination must be reachable from the workers.
+them, so the destination must be writable from the workers. On coffea-casa that
+means an EOS area plus a token for it (README, "Skims on EOS").
 """
 
 import argparse
@@ -35,6 +37,7 @@ def parse_args(argv=None):
     parser.add_argument("--maxchunks", type=int, help="at most this many chunks per dataset")
     parser.add_argument("--max-files", type=int, help="at most this many files per dataset")
     parser.add_argument("--skim-dest", help="fsspec URL or path for per-candidate parquet skims")
+    parser.add_argument("--skim-token-file", help="file holding an EOS token for a root:// --skim-dest")
     parser.add_argument("--group", nargs="+", help="only datasets of these sample groups")
     parser.add_argument("--role", nargs="+", help="only datasets of these roles (signal/background/data)")
     parser.add_argument("--process", nargs="+", help="only datasets of these processes")
@@ -60,8 +63,8 @@ def main(argv=None):
     print("%d datasets, %d files, executor %s" % (len(fileset), nfiles, args.executor))
 
     config = load_config(args.config)
-    proc = DiMuProcessor(config, skim_dest=args.skim_dest)
-    print("skims: %s" % (proc.skim_dest or "off (no --skim-dest)"))
+    proc = DiMuProcessor(config, skim_dest=args.skim_dest, skim_token_file=args.skim_token_file)
+    print("skims: %s%s" % (proc.skim_dest or "off (no --skim-dest)", " (EOS token)" if proc._skim_token else ""))
 
     executor = runner.make_executor(args.executor, workers=args.workers, scheduler=args.scheduler,
                                     sidm_spec=args.sidm_spec)

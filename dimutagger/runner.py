@@ -106,29 +106,42 @@ def make_executor(kind, workers=4, scheduler=None, client=None, sidm_spec=None):
     raise ValueError("unknown executor %r (iterative, futures, dask)" % kind)
 
 
-def probe_destination(dest, storage_options=None, client=None):
-    """Write, read back and delete a small parquet file under `dest`.
+def probe_destination(dest, storage_options=None, client=None, token_file=None):
+    """Write, read back and delete a small parquet file in a new directory under `dest`.
 
     With a Dask `client` this runs on a worker, which is where the skims are
-    written. Returns (hostname, rows read back); raises if not writable.
+    written. `token_file` holds an EOS token for a root:// `dest` (see
+    ``storage``); it is read here and sent to the worker. Returns
+    (hostname, rows read back, cleaned up); raises if `dest` is not writable.
+    Cleaning up is best effort: a leftover ``_probe_*`` directory is harmless.
     """
+    from . import storage
+
     opts = dict(storage_options or {})
+    token = storage.read_token(token_file) if token_file else None
+    storage.check_destination(dest, token)
 
     def probe():
-        import posixpath
+        import io
         import socket
         import uuid
 
         import awkward as ak
-        import fsspec
+        import pyarrow.parquet as pq
 
-        fs, root = fsspec.core.url_to_fs(dest, **opts)
-        fs.makedirs(root, exist_ok=True)
-        url = fs.unstrip_protocol(posixpath.join(root.rstrip("/"), "_probe_%s.parquet" % uuid.uuid4().hex[:8]))
-        ak.to_parquet(ak.Array({"x": [1, 2, 3]}), url, storage_options=opts)
-        rows = len(ak.from_parquet(url, storage_options=opts))
-        fs.rm(fs._strip_protocol(url))
-        return socket.gethostname(), rows
+        from dimutagger import storage
+
+        subdir = storage.join(dest, "_probe_%s" % uuid.uuid4().hex[:8])
+        url = storage.join(subdir, "probe.parquet")
+        storage.write_bytes(url, storage.parquet_bytes(ak.Array({"x": [1, 2, 3]})), opts, token)
+        rows = pq.read_table(io.BytesIO(storage.read_bytes(url, opts, token))).num_rows
+        try:
+            storage.remove(url, opts, token)
+            storage.remove(subdir, opts, token, directory=True)
+            cleaned = True
+        except OSError:
+            cleaned = False
+        return socket.gethostname(), rows, cleaned
 
     if client is None:
         return probe()

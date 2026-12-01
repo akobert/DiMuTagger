@@ -57,6 +57,11 @@ skim:
   dest: null
   # Passed to fsspec (e.g. credentials for s3://, or {} for local / root://).
   storage_options: {}
+  # File holding an EOS token for a root:// dest on CERN EOS (README, "Skims on
+  # EOS"), e.g. ~/.eos_dimuskims_token. Only the path is stored here: the token
+  # is read when the processor is created and never written to the outputs.
+  # scripts/run.py and build_datasets.py --skim-token-file override this.
+  token_file: null
 
 dataset:
   # scripts/build_datasets.py: skims -> train.parquet / validation.parquet.

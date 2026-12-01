@@ -26,7 +26,6 @@ candidates.py); truth labels from truth.py.
 """
 
 import hashlib
-import posixpath
 import re
 
 import awkward as ak
@@ -37,7 +36,7 @@ from coffea import processor
 
 from . import candidates as cands
 from . import schema  # noqa: F401  (installs SIDM's local2global patch, also on workers)
-from . import truth
+from . import storage, truth
 from .config import llp_pdgid_list, load_config
 
 EVENT_FIELDS = ("run", "luminosityBlock", "event")
@@ -179,9 +178,13 @@ class DiMuProcessor(processor.ProcessorABC):
         fsspec URL / path for parquet skims; overrides ``config["skim"]["dest"]``.
     skim_storage_options : dict or None
         Overrides ``config["skim"]["storage_options"]``.
+    skim_token_file : str or None
+        File holding an EOS token for a ``root://`` skim_dest (``storage``);
+        overrides ``config["skim"]["token_file"]``. Read here, in the client
+        process; the token reaches the workers inside this object only.
     """
 
-    def __init__(self, config=None, skim_dest=None, skim_storage_options=None):
+    def __init__(self, config=None, skim_dest=None, skim_storage_options=None, skim_token_file=None):
         if config is None or isinstance(config, str):
             config = load_config(config)
         self.config = config
@@ -196,6 +199,10 @@ class DiMuProcessor(processor.ProcessorABC):
         self.skim_dest = skim_dest if skim_dest is not None else config["skim"]["dest"]
         self.skim_storage_options = dict(
             skim_storage_options if skim_storage_options is not None else config["skim"]["storage_options"])
+        token_file = skim_token_file if skim_token_file is not None else config["skim"].get("token_file")
+        self._skim_token = storage.read_token(token_file) if (token_file and self.skim_dest) else None
+        if self.skim_dest:
+            storage.check_destination(self.skim_dest, self._skim_token)
 
     # ------------------------------------------------------------ process --
     def process(self, events):
@@ -464,15 +471,11 @@ class DiMuProcessor(processor.ProcessorABC):
         return ak.zip({k: ak.Array(np.asarray(a)) for k, a in cols.items()}, depth_limit=1)
 
     def _write_skim(self, table, md):
-        import fsspec
-
-        fs, root = fsspec.core.url_to_fs(self.skim_dest, **self.skim_storage_options)
+        """Write one chunk's skim to <skim_dest>/<dataset>/<file>_<start>-<stop>.parquet; return its URL."""
         stem = md.get("fileuuid") or hashlib.sha1(md["filename"].encode()).hexdigest()[:16]
         if isinstance(stem, bytes):
             stem = stem.hex()
-        dirpath = posixpath.join(root.rstrip("/"), _safe_path(md["dataset"]))
-        fs.makedirs(dirpath, exist_ok=True)
-        path = posixpath.join(dirpath, "%s_%d-%d.parquet" % (stem, md["entrystart"], md["entrystop"]))
-        url = fs.unstrip_protocol(path)
-        ak.to_parquet(table, url, storage_options=self.skim_storage_options)
+        url = storage.join(self.skim_dest, _safe_path(md["dataset"]),
+                           "%s_%d-%d.parquet" % (stem, md["entrystart"], md["entrystop"]))
+        storage.write_bytes(url, storage.parquet_bytes(table), self.skim_storage_options, self._skim_token)
         return url

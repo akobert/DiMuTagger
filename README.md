@@ -27,6 +27,7 @@ dimutagger/
   truth.py                gen-ancestry walk, DSA Delta R matching, truth labels
   processor.py            DiMuProcessor: histograms, cutflow, per-candidate parquet skims
   runner.py               executors (coffea-casa Dask via sidm), run/save helpers
+  storage.py              skim files: fsspec paths, or root:// on CERN EOS with an EOS token
   plotting.py             shape plots, signal efficiency, cutflow and ancestor tables
   datasets.py             skims -> train.parquet / validation.parquet
   examine.py              feature shapes, single-feature AUC ranking, correlations
@@ -107,10 +108,55 @@ python3 scripts/examine_datasets.py datasets/test
 ```
 
 On coffea-casa, run `run.py --executor dask` (scheduler `tls://localhost:8786`)
-with a `--skim-dest` the workers can write, or use
+with a `--skim-dest` the workers can write (an EOS area, see below), or use
 [`notebooks/coffea_casa.ipynb`](notebooks/coffea_casa.ipynb), which runs all of the above.
-Outside coffea-casa, `make_fileset.py --redirector root://cmseos.fnal.gov/`
-replaces the `root://xcache//` paths.
+Without a skim destination the run still gives the histograms, cutflow and
+plots, but no training datasets. Outside coffea-casa,
+`make_fileset.py --redirector root://cmseos.fnal.gov/` replaces the
+`root://xcache//` paths.
+
+### Skims on EOS
+
+The Dask workers write the skims, and on coffea-casa they share no disk with
+the notebook pod; their CMS token is read-only (`storage.read:/`, checked
+2026-11-30). So the skims go to a CERN EOS area (e.g. CERNBox), written with an
+EOS token that the owner makes on lxplus for one directory.
+
+1. On lxplus: create the directory, then a token for it. Use the
+   `/eos/user/<i>/<user>/` form of the path (`/eos/home-<i>/...` is only how
+   lxplus mounts it; `eos token` rejects it):
+
+   ```bash
+   mkdir -p /eos/user/<i>/<user>/DiMuSkims
+   eos root://eosuser.cern.ch token --path /eos/user/<i>/<user>/DiMuSkims/ --permission rwx --tree \
+       --expires $(( $(date +%s) + 7*24*3600 ))
+   ```
+
+   The token allows reading and writing under that directory only, until it
+   expires (7 days here). A single token can't be revoked, so keep it short
+   and make a new one when needed.
+2. In a coffea-casa terminal: save it, readable only by you.
+
+   ```bash
+   cat > ~/.eos_dimuskims_token     # paste the token, Enter, Ctrl-D
+   chmod 600 ~/.eos_dimuskims_token
+   ```
+3. In the notebook: `SKIM_DEST = "root://eosuser.cern.ch//eos/user/<i>/<user>/DiMuSkims/" + TAG` and
+   `SKIM_TOKEN_FILE = "~/.eos_dimuskims_token"`, then run the probe cell. With the scripts:
+   `run.py --skim-dest ... --skim-token-file ~/.eos_dimuskims_token`, and the same
+   `--skim-token-file` for `build_datasets.py` (or `skim.token_file` in `config.yaml`).
+
+The token is read in the pod when the processor is created and reaches the
+workers inside it; files are written and read with the XRootD Python client,
+with `?authz=<token>` on each URL (`dimutagger/storage.py`). `summary.json`,
+`hists.coffea` and the manifests store the plain URLs, and errors show the
+token as `<token>`. Never commit or paste the token.
+
+What has been checked: from the pod, `xrdcp` with the token wrote to CERNBox
+with coffea-casa's XCache client plugin and CMS token loaded, as on the
+workers. The Python-client code is tested against a fake XRootD module
+(`tests/test_storage.py`); the probe cell confirms it on a worker, including
+creating a subdirectory, before a large run.
 
 ### Samples
 
@@ -145,7 +191,8 @@ Each leg's gen muon is walked up the mother chain. A candidate gets the first la
   in the files, the normalisation as in SIDM), `sumw_runs` (Runs tree, a
   cross-check only: SIDM's census found it undercounts in some signal files)
   and skim file list.
-- Skims: one parquet file per chunk, one row per candidate, ~300 columns: the
+- Skims (`<skim dest>/<dataset>/<file>_<start>-<stop>.parquet`): one parquet
+  file per chunk, one row per candidate, ~300 columns: the
   vertex-table columns, derived quantities (`lxy_bs`, `lxy_bs_sig`, `mass`,
   `cos_alpha_xy`, `shared_segments`, ...), both legs (`mu1_*`, `mu2_*`,
   including refitted-track variables `mu*_refit_*`), triggers (`HLT_*`,
@@ -191,7 +238,8 @@ its own DSA copy), an LLPnanoAODv1-like QCD file without refitted tracks
 tests check every candidate's truth label, the derived quantities, cutflow,
 histograms, the datasets' targets/splits/weights, the examination, sample
 filesets from SIDM's real YAMLs, the futures and Dask executors (workers
-without the repository), and the notebook end to end.
+without the repository), skims written to and read back from a fake EOS area
+through a fake XRootD client (the token never saved), and the notebook end to end.
 
 ## Checks on real files
 
@@ -219,7 +267,7 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   over a TB, so use `--max-files` (or a preselection) for full runs.
 
 Still open:
-- A worker-writable skim destination on coffea-casa: the notebook's storage check shows what the pod and a
-  worker can see, and `runner.probe_destination` confirms a choice.
+- Skims on EOS from the Dask workers: run the notebook's probe cell with the
+  token before a large run (see "Skims on EOS").
 - Histogram ranges on full samples.
 - Run 3: no LLPNanoAODs yet; era is carried as metadata only.
