@@ -14,8 +14,10 @@ for LLPNanoAOD input; the DiMuonTagger custom NanoAOD (`DiMuonVtx`) is not used.
 Status: steps 1 (training/validation datasets) and 2 (examination code) are in
 place, tested on synthetic files and run locally on one real file each of
 SIDM 4Mu signal, QCD, DYJetsToLL and DoubleMuon data (see
-[Checks on real files](#checks-on-real-files)). They have not run on
-coffea-casa or on full samples yet. The tagger itself (step 3) is not started.
+[Checks on real files](#checks-on-real-files)). On coffea-casa (2026-12-01) the
+run has processed the same signal and QCD files on a Dask worker, with the same
+counts, and written their skims to CERN EOS. Building the datasets there, and
+full samples, are not done yet. The tagger itself (step 3) is not started.
 
 ```
 config.yaml               truth (LLP pdgIds, DSA matching), triggers, split, skims, dataset building
@@ -166,8 +168,10 @@ token as `<token>`. Never commit or paste the token.
 What has been checked: from the pod, `xrdcp` with the token wrote to CERNBox
 with coffea-casa's XCache client plugin and CMS token loaded, as on the
 workers. The Python-client code is tested against a fake XRootD module
-(`tests/test_storage.py`); the probe cell confirms it on a worker, including
-creating a subdirectory, before a large run.
+(`tests/test_storage.py`). On coffea-casa (2026-12-01), the probe cell and a
+two-file run wrote to CERNBox from a Dask worker, including creating
+subdirectories. Run the probe cell again after changing the token or the
+destination.
 
 ### Samples
 
@@ -276,9 +280,18 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
 - About 0.5 kB of skim per candidate: one QCD_Pt50To80 file (19k events) gives
   31k candidates, ~16 MB. Running every unskimmed background file would give
   over a TB, so use `--max-files` (or a preselection) for full runs.
+- On coffea-casa (2026-12-01), the signal and QCD files above ran on one Dask
+  worker with the same counts (7171 signal candidates for 3410 decays; 31235
+  QCD candidates), and their skims were written to CERNBox. The worker peaked
+  at 0.5 GB of its 4.1 GB, but each file was a single small chunk (3.4k and
+  19k events); 100k-event chunks have not been measured.
 
 Still open:
-- Skims on EOS from the Dask workers: run the notebook's probe cell with the
-  token before a large run (see "Skims on EOS").
+- Datasets built from the EOS skims on coffea-casa (the notebook's build cell).
+- coffea-casa's adaptive scaling once retired the only worker in the middle of a
+  run (2026-12-01). Its results were lost and no worker came back, so the
+  progress bar stopped. If that happens, look for `Retire worker names` in the
+  scheduler log, then interrupt, restart the server (File → Hub Control Panel)
+  and rerun.
 - Histogram ranges on full samples.
 - Run 3: no LLPNanoAODs yet; era is carried as metadata only.
