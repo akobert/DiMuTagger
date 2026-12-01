@@ -15,9 +15,10 @@ Status: steps 1 (training/validation datasets) and 2 (examination code) are in
 place, tested on synthetic files and run locally on one real file each of
 SIDM 4Mu signal, QCD, DYJetsToLL and DoubleMuon data (see
 [Checks on real files](#checks-on-real-files)). On coffea-casa (2026-12-01) the
-run has processed the same signal and QCD files on a Dask worker, with the same
-counts, and written their skims to CERN EOS. Building the datasets there, and
-full samples, are not done yet. The tagger itself (step 3) is not started.
+whole notebook has run on the same signal and QCD files: the run on a Dask
+worker (same counts), skims on CERN EOS, the datasets built from them and the
+examination. Full samples have not run yet. The tagger itself (step 3) is not
+started.
 
 ```
 config.yaml               truth (LLP pdgIds, DSA matching), triggers, split, skims, dataset building
@@ -284,10 +285,18 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   worker with the same counts (7171 signal candidates for 3410 decays; 31235
   QCD candidates), and their skims were written to CERNBox. The worker peaked
   at 0.5 GB of its 4.1 GB, but each file was a single small chunk (3.4k and
-  19k events); 100k-event chunks have not been measured.
+  19k events); 100k-event chunks have not been measured. The notebook pod then
+  read the skims back from EOS and built the datasets (all 78791 rows used,
+  7171 signal, validation fraction 0.302), and the examination ran.
+- With only these two files, the best single features are mostly kinematic:
+  dimuon `pt` (AUC 0.90), the legs' pt and their errors, and `trigger_any`
+  (0.84). Among the vertex features, `cos_alpha_xy` ranks highest (0.85). Much
+  of this separates a 500 GeV signal from QCD_Pt50To80 rather than displaced
+  decays from background. The legs' `etaErr`/`phiErr` exist only for DSA legs
+  and `trkPt` only for PAT legs, so their NaN fractions follow the pair type;
+  AUCs use the finite values only.
 
 Still open:
-- Datasets built from the EOS skims on coffea-casa (the notebook's build cell).
 - coffea-casa's adaptive scaling once retired the only worker in the middle of a
   run (2026-12-01). Its results were lost and no worker came back, so the
   progress bar stopped. If that happens, look for `Retire worker names` in the
