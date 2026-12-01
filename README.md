@@ -86,7 +86,13 @@ into your home and `pip install --user -e <SIDM clone>`). `--user` puts it in
 `setup.py` declares no dependencies, so this installs nothing else: use the
 image's coffea. The Dask workers get sidm from
 `sidm.tools.scaleout.make_dask_client` (pip install from GitHub) and DiMuTagger
-as a zip uploaded by `runner.ship_package_to_workers`.
+as a zip uploaded by `runner.ship_package_to_workers`. The Dask scheduler runs
+in its own pod, and recent Dask unpickles every task graph there; coffea's
+processing tasks carry `DiMuSchema` (dimutagger, built on sidm's schema), so
+`runner.ship_packages_to_scheduler` sends both packages' Python files there as
+zips. Without it the scheduler logs "Error during deserialization of the task
+graph" and the run hangs after preprocessing (found on coffea-casa 2026-12-01).
+`make_executor("dask")` does both.
 
 **Locally** (Python ≥ 3.10): `pip install -r requirements.txt`, then
 `pip install -e <SIDM checkout>` or `export SIDM_PATH=<SIDM checkout>`.
@@ -243,7 +249,7 @@ its own DSA copy), an LLPnanoAODv1-like QCD file without refitted tracks
 tests check every candidate's truth label, the derived quantities, cutflow,
 histograms, the datasets' targets/splits/weights, the examination, sample
 filesets from SIDM's real YAMLs, the futures and Dask executors (workers
-without the repository), skims written to and read back from a fake EOS area
+without the repository, and a scheduler process without dimutagger or sidm), skims written to and read back from a fake EOS area
 through a fake XRootD client (the token never saved), and the notebook end to end.
 
 ## Checks on real files

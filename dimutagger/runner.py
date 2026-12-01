@@ -44,6 +44,23 @@ def load_fileset(fileset, groups=None, roles=None, processes=None, datasets=None
     return out
 
 
+def _zip_package(pkg_dir, top, subpackages=("",)):
+    """The .py files of a package (and of the listed subpackages) as zip bytes, under <top>/."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        for sub in subpackages:
+            directory = os.path.join(pkg_dir, sub)
+            if not os.path.isfile(os.path.join(directory, "__init__.py")):
+                continue
+            for name in sorted(os.listdir(directory)):
+                if name.endswith(".py"):
+                    archive.write(os.path.join(directory, name), "/".join(p for p in (top, sub, name) if p))
+    return buf.getvalue()
+
+
 def ship_package_to_workers(client):
     """Zip dimutagger and upload it to the Dask workers; returns the zip path.
 
@@ -52,18 +69,80 @@ def ship_package_to_workers(client):
     join later get it too and a re-run after an edit replaces it.
     """
     import tempfile
-    import zipfile
 
     from distributed.diagnostics.plugin import UploadFile
 
-    pkg_dir = os.path.dirname(os.path.abspath(__file__))
     path = os.path.join(tempfile.mkdtemp(prefix="dimutagger-"), "dimutagger.zip")
-    with zipfile.ZipFile(path, "w") as archive:
-        for name in sorted(os.listdir(pkg_dir)):
-            if name.endswith(".py"):
-                archive.write(os.path.join(pkg_dir, name), "dimutagger/" + name)
+    with open(path, "wb") as handle:
+        handle.write(_zip_package(os.path.dirname(os.path.abspath(__file__)), "dimutagger"))
     client.register_plugin(UploadFile(path, load=True), name="dimutagger-package")
     return path
+
+
+def ship_packages_to_scheduler(client):
+    """Make dimutagger and sidm importable on the Dask scheduler; returns the packages sent.
+
+    Recent Dask versions unpickle every task graph on the scheduler, and
+    coffea's processing tasks carry the schema class (``schema.DiMuSchema``,
+    built on sidm's LLPNanoAODSchema) by reference. coffea-casa's scheduler runs
+    in its own pod, with coffea but without your home directory: without this
+    it rejects those tasks ("Error during deserialization of the task graph")
+    and the run waits forever, while preprocessing and the probe still work.
+
+    Both packages' Python files go to the scheduler as zips on its sys.path.
+    A new scheduler needs them again; ``make_executor`` sends them every time.
+    """
+    import sidm
+
+    sidm_dir = os.path.dirname(os.path.abspath(sidm.__file__))
+    payloads = [("dimutagger", _zip_package(os.path.dirname(os.path.abspath(__file__)), "dimutagger")),
+                ("sidm", _zip_package(sidm_dir, "sidm", ("", "tools", "definitions")))]
+    return client.run_on_scheduler(_scheduler_installer(payloads))
+
+
+def _scheduler_installer(payloads):
+    """A function for ``run_on_scheduler`` that puts the (name, zip bytes) payloads on sys.path.
+
+    It is a closure, so it is pickled by value: the scheduler can load it
+    without dimutagger. A package the scheduler already imports from elsewhere
+    is left alone (e.g. a LocalCluster, whose scheduler shares the client's
+    process). Each zip is named by its content hash, so an edited package
+    replaces an earlier upload instead of reusing zipimport's cached copy.
+    """
+
+    def install():
+        import hashlib
+        import importlib
+        import importlib.util
+        import os
+        import sys
+        import tempfile
+
+        target = os.path.join(tempfile.gettempdir(), "dimutagger-scheduler-%d" % os.getpid())
+
+        def inside(path):
+            return os.path.abspath(path or "").startswith(target + os.sep)
+
+        replaced = set()
+        for name, data in payloads:
+            spec = importlib.util.find_spec(name) if name not in sys.modules else sys.modules[name].__spec__
+            if spec is not None and not inside(spec.origin):
+                continue                                   # importable already, not from an earlier upload
+            os.makedirs(target, exist_ok=True)
+            path = os.path.join(target, "%s-%s.zip" % (name, hashlib.sha1(data).hexdigest()[:12]))
+            if not os.path.exists(path):
+                with open(path + ".part", "wb") as handle:
+                    handle.write(data)
+                os.replace(path + ".part", path)
+            sys.path[:] = [path] + [p for p in sys.path if not (inside(p) and os.path.basename(p).startswith(name + "-"))]
+            replaced.add(name)
+        for module in [m for m in sys.modules if m.split(".")[0] in replaced]:
+            del sys.modules[module]
+        importlib.invalidate_caches()
+        importlib.import_module("dimutagger.schema")   # fails here, with the real error, if it can't be imported
+        return sorted(replaced)
+
+    return install
 
 
 def make_dask_client(scheduler=None, sidm_spec=None):
@@ -90,7 +169,8 @@ def make_executor(kind, workers=4, scheduler=None, client=None, sidm_spec=None):
 
     For dask, pass a `client` (whose workers can already import sidm), or a
     `scheduler` address: then ``make_dask_client`` installs sidm there.
-    dimutagger itself is always shipped to the workers.
+    dimutagger itself is always shipped to the workers, and dimutagger and
+    sidm to the scheduler (``ship_packages_to_scheduler``).
     """
     from coffea import processor
 
@@ -102,6 +182,7 @@ def make_executor(kind, workers=4, scheduler=None, client=None, sidm_spec=None):
         if client is None:
             client = make_dask_client(scheduler, sidm_spec)
         ship_package_to_workers(client)
+        ship_packages_to_scheduler(client)
         return processor.DaskExecutor(client=client)
     raise ValueError("unknown executor %r (iterative, futures, dask)" % kind)
 

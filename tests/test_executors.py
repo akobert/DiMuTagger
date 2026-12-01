@@ -4,10 +4,20 @@ The Dask test uses a LocalCluster whose worker processes cannot import
 dimutagger from the repository, as on coffea-casa: it reaches them only through
 the zip that runner.ship_package_to_workers uploads. sidm stays importable on
 the workers (on coffea-casa, sidm's make_dask_client pip-installs it there).
+
+coffea-casa's scheduler also runs apart, without dimutagger or sidm, and recent
+Dask unpickles task graphs there. test_dask_scheduler_without_packages starts
+such a scheduler (and a worker with sidm only) as separate processes: without
+runner.ship_packages_to_scheduler the processing tasks are rejected and the run
+hangs after preprocessing.
 """
 
+import concurrent.futures
 import glob
 import os
+import subprocess
+import sys
+import time
 
 import pytest
 
@@ -60,6 +70,7 @@ def test_dask_local_cluster(synthetic_fileset, iterative_run, tmp_path):
     with distributed.LocalCluster(n_workers=2, threads_per_worker=1, processes=True,
                                   dashboard_address=None) as cluster, distributed.Client(cluster) as client:
         assert not any(client.run(_hide_package).values())
+        assert runner.ship_packages_to_scheduler(client) == []    # in-process scheduler: left alone
         out = _run(synthetic_fileset, runner.make_executor("dask", client=client), tmp_path / "skims")
     assert _cutflows(out) == _cutflows(iterative_run["record"]["output"])
     written = set().union(*(o["skim_files"] for o in out.values()))
@@ -70,3 +81,68 @@ def test_dask_local_cluster(synthetic_fileset, iterative_run, tmp_path):
 def test_probe_destination(tmp_path):
     host, rows, cleaned = runner.probe_destination(str(tmp_path / "probe"))
     assert rows == 3 and not list((tmp_path / "probe").iterdir())
+
+
+def _importable_check():
+    """A function telling whether dimutagger and sidm import; nested, so the scheduler gets it by value."""
+
+    def importable():
+        import importlib.util
+
+        return [importlib.util.find_spec(m) is not None for m in ("dimutagger", "sidm")]
+
+    return importable
+
+
+@pytest.fixture
+def split_cluster(tmp_path):
+    """Scheduler that imports neither dimutagger nor sidm, one worker with sidm only (coffea-casa's layout)."""
+    distributed = pytest.importorskip("distributed")
+    workdir = tmp_path / "cluster"
+    workdir.mkdir()
+    sched_file = str(workdir / "scheduler.json")
+    clean = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    logs = [open(str(workdir / name), "w") for name in ("scheduler.log", "worker.log")]
+    procs = [subprocess.Popen([sys.executable, "-m", "distributed.cli.dask_scheduler", "--scheduler-file", sched_file,
+                               "--no-dashboard", "--port", "0"], cwd=str(workdir), env=clean,
+                              stdout=logs[0], stderr=subprocess.STDOUT)]
+    try:
+        for _ in range(150):
+            if os.path.exists(sched_file):
+                break
+            time.sleep(0.2)
+        worker_env = dict(clean, PYTHONPATH=os.environ.get("SIDM_PATH", ""))
+        procs.append(subprocess.Popen([sys.executable, "-m", "distributed.cli.dask_worker", "--scheduler-file",
+                                       sched_file, "--nthreads", "1", "--no-dashboard"], cwd=str(workdir),
+                                      env=worker_env, stdout=logs[1], stderr=subprocess.STDOUT))
+        with distributed.Client(scheduler_file=sched_file, timeout="30s") as client:
+            client.wait_for_workers(1, timeout=60)
+            yield client
+    finally:
+        for proc in procs:
+            proc.terminate()
+        for proc in procs:
+            proc.wait(timeout=30)
+        for log in logs:
+            log.close()
+
+
+def test_dask_scheduler_without_packages(split_cluster, synthetic_fileset, iterative_run, tmp_path):
+    client = split_cluster
+    importable = _importable_check()
+    scheduler_had = client.run_on_scheduler(importable)
+    assert scheduler_had[0] is False and [v[0] for v in client.run(importable).values()] == [False]
+    executor = runner.make_executor("dask", client=client)
+    assert client.run_on_scheduler(importable) == [True, True]
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    try:
+        out = pool.submit(_run, synthetic_fileset, executor, tmp_path / "skims").result(timeout=180)
+    except concurrent.futures.TimeoutError:
+        errors = [m for level, m in client.get_scheduler_logs(n=200) if level == "ERROR"]
+        pytest.fail("run hung; scheduler errors: %s" % errors)
+    finally:
+        pool.shutdown(wait=False)
+    assert _cutflows(out) == _cutflows(iterative_run["record"]["output"])
+    expected = ["dimutagger"] + (["sidm"] if not scheduler_had[1] else [])
+    assert runner.ship_packages_to_scheduler(client) == expected        # a re-send replaces the earlier upload
+    assert client.run_on_scheduler(importable) == [True, True]
