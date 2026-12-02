@@ -253,11 +253,14 @@ def counts_table(df):
 def manifest_markdown(manifest):
     from .plotting import markdown_table
 
+    weights = manifest["config"]["dataset"]["weights"]
     lines = ["# Training / validation datasets", "",
-             "Created %s from tag `%s` (DiMuTagger %s). Config: preselection %s, validation fraction %s." % (
+             "Created %s from tag `%s` (DiMuTagger %s). Config: preselection %s, validation fraction %s, "
+             "weights: signal %s, background %s, signal-sample negatives %s of the background." % (
                  manifest["created_utc"], manifest["inputs"].get("tag"), manifest["dimutagger_commit"],
                  manifest["config"]["dataset"]["preselection"] or "none",
-                 manifest["config"]["split"]["validation_fraction"]), ""]
+                 manifest["config"]["split"]["validation_fraction"],
+                 weights["signal"], weights["background"], weights["signal_sample_negatives_fraction"]), ""]
     rows = manifest["counts"]
     summary = {}
     for r in rows:
