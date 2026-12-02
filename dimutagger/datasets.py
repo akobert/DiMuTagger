@@ -142,6 +142,11 @@ def select_dataset(df, meta, sumw, cfg):
 
 def train_weights(df, cfg):
     """Default training weight (see config.yaml dataset.weights)."""
+    return _train_weights(df, cfg)[0]
+
+
+def _train_weights(df, cfg):
+    """(training weights, background reweighting report or None)."""
     w = cfg["dataset"]["weights"]
     out = np.zeros(len(df))
     target = df["target"].to_numpy()
@@ -163,6 +168,12 @@ def train_weights(df, cfg):
     neg = (target == 0) & from_sig
     out[neg] = mode_weight("equal" if w["signal"] == "equal" else "unit", neg)
 
+    report = None
+    rw = w.get("reweight") or {}
+    if rw.get("variable"):
+        out, report = reweight_background(df, out, sig, {"background samples": bkg_phys, "signal-sample negatives": neg},
+                                          rw)
+
     split = df["split"].to_numpy()
     frac = float(w["signal_sample_negatives_fraction"])
     for s in SPLITS:
@@ -176,7 +187,112 @@ def train_weights(df, cfg):
                 tot = out[cls].sum()
                 if tot != 0:
                     out[cls] /= tot
+    return out, report
+
+
+# Same as candidates.PAIR_NAMES (not imported: candidates needs awkward, this module only pandas).
+_PAIR_NAMES = {0: "pat_pat", 1: "pat_dsa", 2: "dsa_dsa"}
+
+
+def reweight_background(df, weights, sig, groups, rw):
+    """Scale background weights so the background's distribution of one column matches the signal's.
+
+    `groups`: {name: mask} of background rows, each reweighted on its own and
+    keeping its total weight per split (and pair type, if ``per_pair_type``),
+    so shares between groups and pair types are unchanged. Per bin, the factor
+    is (signal fraction) / (background fraction), from weighted histograms of
+    the train split; both splits get the same factors, so the validation split
+    shows how well they carry over. Bins without signal get factor 0; factors
+    above ``max_factor`` are capped. Values outside the bins count in the end
+    bins; rows where the column is NaN keep their weight.
+
+    Returns (new weights, report: one dict per pair type and group).
+    """
+    var = rw["variable"]
+    if var not in df:
+        raise ValueError("dataset.weights.reweight.variable %r is not a skim column" % var)
+    x = df[var].to_numpy(dtype=np.float64)
+    finite = np.isfinite(x)
+    split = df["split"].to_numpy()
+    train = split == "train"
+    ptype = df["pair_type"].to_numpy()
+    if rw.get("per_pair_type", True):
+        pairs = {_PAIR_NAMES.get(int(t), str(t)): ptype == t for t in np.unique(ptype)}
+    else:
+        pairs = {"all": np.ones(len(df), dtype=bool)}
+    any_bkg = np.zeros(len(df), dtype=bool)
+    for mask in groups.values():
+        any_bkg |= mask
+    cap = rw.get("max_factor")
+    out = np.asarray(weights, dtype=np.float64).copy()
+    report = []
+    for pname, in_p in pairs.items():
+        s_rows = sig & train & in_p & finite
+        s_tot = out[s_rows].sum()
+        if s_tot <= 0:
+            report.append({"pair_type": pname, "skipped": "no signal in the train split"})
+            continue
+        edges = _reweight_edges(x[(sig | any_bkg) & train & in_p & finite], rw.get("bins", 20))
+        s_frac = _hist(x[s_rows], out[s_rows], edges) / s_tot
+        for gname, g in groups.items():
+            b_rows = g & train & in_p & finite
+            b_hist = _hist(x[b_rows], out[b_rows], edges)
+            if not b_rows.any() or b_hist.sum() <= 0:
+                continue
+            b_frac = b_hist / b_hist.sum()
+            factor = np.where(b_frac > 0, s_frac / np.where(b_frac > 0, b_frac, 1.0), 0.0)
+            capped = (factor > cap) if cap else np.zeros(len(factor), dtype=bool)
+            if cap:
+                factor = np.minimum(factor, cap)
+            totals = {s: out[g & in_p & (split == s)].sum() for s in SPLITS}
+            n_eff_before = _n_eff(out[b_rows])
+            apply = g & in_p & finite
+            out[apply] *= factor[_bin_index(x[apply], edges)]
+            for s in SPLITS:
+                rows = g & in_p & (split == s)
+                tot = out[rows].sum()
+                if tot > 0 and totals[s] > 0:
+                    out[rows] *= totals[s] / tot
+            report.append({
+                "pair_type": pname, "group": gname, "bins": len(edges) - 1,
+                "edges": [float(edges[0]), float(edges[-1])],
+                "max_factor": float(np.max(np.where(b_frac > 0, s_frac / np.where(b_frac > 0, b_frac, 1.0), 0.0))),
+                "weight_in_capped_bins": float(b_frac[capped].sum()),
+                "weight_in_bins_without_signal": float(b_frac[(s_frac == 0) & (b_frac > 0)].sum()),
+                "signal_in_bins_without_background": float(s_frac[b_frac <= 0].sum()),
+                "effective_rows_before": n_eff_before, "effective_rows_after": _n_eff(out[b_rows]),
+            })
+    return out, report
+
+
+def _reweight_edges(values, bins):
+    """Bin edges: `bins` if a sequence, else `bins` bins over the 0.5-99.5% range (log-spaced if positive
+    and spanning a factor of 10 or more)."""
+    if np.ndim(bins):
+        return np.asarray(bins, dtype=np.float64)
+    lo, hi = np.quantile(values, [0.005, 0.995]) if len(values) else (0.0, 1.0)
+    if hi <= lo:
+        lo, hi = lo - 0.5, hi + 0.5
+    if lo > 0 and hi / lo >= 10:
+        return np.geomspace(lo, hi, int(bins) + 1)
+    return np.linspace(lo, hi, int(bins) + 1)
+
+
+def _bin_index(x, edges):
+    return np.clip(np.searchsorted(edges, x, side="right") - 1, 0, len(edges) - 2)
+
+
+def _hist(x, w, edges):
+    out = np.zeros(len(edges) - 1)
+    np.add.at(out, _bin_index(x, edges), w)
     return out
+
+
+def _n_eff(w):
+    """Effective number of rows, (sum w)^2 / sum w^2."""
+    w = np.asarray(w, dtype=np.float64)
+    s2 = (w ** 2).sum()
+    return float(w.sum() ** 2 / s2) if s2 > 0 else 0.0
 
 
 def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, storage_options=None, token_file=None,
@@ -216,7 +332,13 @@ def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, stor
     if not frames:
         raise RuntimeError("no candidates selected: check the skims, roles and dataset.preselection")
     full = pd.concat(frames, ignore_index=True)
-    full["train_weight"] = train_weights(full, cfg)
+    full["train_weight"], reweight = _train_weights(full, cfg)
+    for r in reweight or []:
+        if "skipped" in r:
+            log("  reweighting %s: skipped, %s" % (r["pair_type"], r["skipped"]))
+        else:
+            log("  reweighting %-8s %-24s effective rows %9.0f -> %9.0f, max factor %.3g" % (
+                r["pair_type"], r["group"], r["effective_rows_before"], r["effective_rows_after"], r["max_factor"]))
 
     os.makedirs(outdir, exist_ok=True)
     outputs = {}
@@ -233,6 +355,8 @@ def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, stor
         "outputs": outputs,
         "datasets": per_dataset,
         "counts": counts_table(full),
+        "effective_rows": effective_rows(full),
+        "reweight": reweight,
     }
     with open(os.path.join(outdir, "manifest.json"), "w") as handle:
         json.dump(manifest, handle, indent=1, sort_keys=True, default=str)
@@ -250,6 +374,15 @@ def counts_table(df):
             for idx, row in table.iterrows()]
 
 
+def effective_rows(df, weight="train_weight"):
+    """Rows and effective rows, (sum w)^2 / sum w^2, per split and target."""
+    out = []
+    for (split, target), sub in df.groupby(["split", "target"], observed=True):
+        w = sub[weight].to_numpy(dtype=np.float64)
+        out.append({"split": split, "target": int(target), "rows": len(sub), "effective_rows": round(_n_eff(w), 1)})
+    return out
+
+
 def manifest_markdown(manifest):
     from .plotting import markdown_table
 
@@ -260,7 +393,13 @@ def manifest_markdown(manifest):
                  manifest["created_utc"], manifest["inputs"].get("tag"), manifest["dimutagger_commit"],
                  manifest["config"]["dataset"]["preselection"] or "none",
                  manifest["config"]["split"]["validation_fraction"],
-                 weights["signal"], weights["background"], weights["signal_sample_negatives_fraction"]), ""]
+                 weights["signal"], weights["background"], weights["signal_sample_negatives_fraction"])]
+    rw = weights.get("reweight") or {}
+    if rw.get("variable"):
+        lines[-1] += (" Background reweighted to the signal's `%s` (%s bins%s, factors capped at %s)." % (
+            rw["variable"], rw.get("bins"), ", per pair type" if rw.get("per_pair_type", True) else "",
+            rw.get("max_factor")))
+    lines.append("")
     rows = manifest["counts"]
     summary = {}
     for r in rows:
@@ -277,6 +416,20 @@ def manifest_markdown(manifest):
         ds_rows.append({"dataset": name, "role": info.get("role", ""), "files": info.get("files", 0),
                         "skim_rows": info.get("skim_rows", 0), "after_preselection": info.get("after_preselection", 0),
                         "used": info.get("used", 0), "note": info.get("skipped", "")})
+    if manifest.get("effective_rows"):
+        lines += ["## Effective rows", "",
+                  "(sum of train_weight)^2 / sum of train_weight^2: how many equally weighted rows the weights are "
+                  "worth.", "",
+                  markdown_table(["split", "target", "rows", "effective_rows"], manifest["effective_rows"]), ""]
+    if manifest.get("reweight"):
+        cols = ["pair_type", "group", "bins", "max_factor", "weight_in_capped_bins", "weight_in_bins_without_signal",
+                "signal_in_bins_without_background", "effective_rows_before", "effective_rows_after"]
+        rows = [dict({c: "" for c in cols}, pair_type=r["pair_type"], group="skipped: " + r["skipped"])
+                if "skipped" in r else {c: round(r[c], 4) if isinstance(r[c], float) else r[c] for c in cols}
+                for r in manifest["reweight"]]
+        lines += ["## Background reweighting (train split)", "",
+                  "Fractions of the background (or signal) weight per pair type and group; effective rows of that "
+                  "background before and after.", "", markdown_table(cols, rows), ""]
     lines += ["## By dataset", "", markdown_table(["dataset", "role", "files", "skim_rows", "after_preselection",
                                                    "used", "note"], ds_rows)]
     return "\n".join(lines) + "\n"

@@ -24,7 +24,8 @@ DEFAULTS = {
         "signal_sample_negatives": [],
         "background_roles": ["background"],
         "weights": {"signal": "equal", "background": "xsec", "signal_sample_negatives_fraction": 0.25,
-                    "balance_classes": True},
+                    "balance_classes": True,
+                    "reweight": {"variable": None, "bins": 20, "per_pair_type": True, "max_factor": 50.0}},
         "max_background_rows_per_dataset": None,
     },
 }
@@ -83,6 +84,19 @@ def validate(cfg):
             raise ValueError("dataset.weights.%s must be one of %s" % (cls, ", ".join(modes)))
     if not 0.0 <= float(ds["weights"]["signal_sample_negatives_fraction"]) < 1.0:
         raise ValueError("dataset.weights.signal_sample_negatives_fraction must be in [0, 1)")
+    rw = ds["weights"]["reweight"]
+    if not isinstance(rw, dict):
+        raise ValueError("dataset.weights.reweight must be a mapping (variable, bins, per_pair_type, max_factor)")
+    if rw["variable"] is not None and not isinstance(rw["variable"], str):
+        raise ValueError("dataset.weights.reweight.variable must be a skim column name or null")
+    bins = rw["bins"]
+    if isinstance(bins, (list, tuple)):
+        if len(bins) < 2 or any(b >= a for a, b in zip(bins[1:], bins[:-1])):
+            raise ValueError("dataset.weights.reweight.bins as a list must be increasing bin edges")
+    elif not isinstance(bins, int) or bins < 1:
+        raise ValueError("dataset.weights.reweight.bins must be a number of bins (>= 1) or a list of edges")
+    if rw["max_factor"] is not None and not float(rw["max_factor"]) > 1.0:
+        raise ValueError("dataset.weights.reweight.max_factor must be > 1 or null")
 
 
 def llp_pdgid_list(cfg):

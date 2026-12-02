@@ -73,3 +73,72 @@ def test_skim_dir_override(iterative_run, tmp_path):
                "--skim-dir", iterative_run["skims"], "--dataset", SIG)
     df = _load(tmp_path / "ds")
     assert set(df["sample"]) == {SIG} and np.isfinite(df["train_weight"]).all()
+
+
+def _reweight_frame(rng, n=4000):
+    sig_pt = np.clip(rng.lognormal(4.5, 0.4, n), 5, 500)                  # hard signal, ~90 GeV
+    bkg_pt = np.exp(rng.uniform(np.log(5), np.log(500), 3 * n))             # background over the whole range
+    bkg_pt[: n // 2] = rng.uniform(1, 3, n // 2)                              # and some below every signal value
+    df = pd.DataFrame({"pt": np.r_[sig_pt, bkg_pt], "pair_type": rng.integers(0, 3, 4 * n),
+                       "split": np.where(rng.random(4 * n) < 0.3, "validation", "train")})
+    sig = np.r_[np.ones(n, dtype=bool), np.zeros(3 * n, dtype=bool)]
+    return df, sig
+
+
+def test_reweight_background_matches_signal():
+    from dimutagger import datasets
+
+    df, sig = _reweight_frame(np.random.default_rng(1))
+    bkg = ~sig
+    w0 = np.random.default_rng(2).uniform(0.5, 1.5, len(df))
+    rw = {"variable": "pt", "bins": 10, "per_pair_type": True, "max_factor": None}
+    w, report = datasets.reweight_background(df, w0, sig, {"background samples": bkg}, rw)
+    pt, ptype, split = df["pt"].to_numpy(), df["pair_type"].to_numpy(), df["split"].to_numpy()
+    train = split == "train"
+    assert [r["pair_type"] for r in report] == ["pat_pat", "pat_dsa", "dsa_dsa"]
+    for t in range(3):
+        p = ptype == t
+        edges = datasets._reweight_edges(pt[train & p], 10)
+        s = datasets._hist(pt[sig & train & p], w[sig & train & p], edges)
+        b = datasets._hist(pt[bkg & train & p], w[bkg & train & p], edges)
+        assert np.allclose(s / s.sum(), b / b.sum())                            # same pt shape after reweighting
+        for sp in ("train", "validation"):
+            rows = bkg & p & (split == sp)
+            assert w[rows].sum() == pytest.approx(w0[rows].sum())               # totals kept
+    assert np.all(w[sig] == w0[sig])                                            # signal untouched
+    low = bkg & (pt < 3)
+    assert np.all(w[low] == 0)                                                  # below every signal value: weight 0
+    for r in report:
+        assert r["weight_in_bins_without_signal"] > 0 and r["signal_in_bins_without_background"] == 0
+        assert r["effective_rows_after"] < r["effective_rows_before"]
+
+    capped, report = datasets.reweight_background(df, w0, sig, {"background samples": bkg}, dict(rw, max_factor=2.0))
+    assert all(r["weight_in_capped_bins"] > 0 and r["max_factor"] > 2.0 for r in report)
+    whole, report = datasets.reweight_background(df, w0, sig, {"background samples": bkg},
+                                                 dict(rw, per_pair_type=False, bins=[1, 10, 100, 1000]))
+    assert [(r["pair_type"], r["bins"]) for r in report] == [("all", 3)]
+
+
+def test_reweight_in_build(iterative_run, tmp_path):
+    from dimutagger import datasets
+    from dimutagger.config import load_config
+
+    with pytest.raises(ValueError):
+        load_config(overrides={"dataset": {"weights": {"reweight": {"max_factor": 0.5}}}})
+    cfg = load_config(overrides={"dataset": {"weights": {"reweight": {"variable": "pt", "bins": 3}}},
+                                 "split": {"validation_fraction": 0.0}})   # the 2 signal candidates in train
+    summary = datasets.load_summary(str(iterative_run["summary"]))
+    manifest = datasets.build(summary, cfg, str(tmp_path / "ds"), log=lambda *a: None)
+    done = [r for r in manifest["reweight"] if "skipped" not in r]
+    assert done and {r["pair_type"] for r in manifest["reweight"]} <= {"pat_pat", "pat_dsa", "dsa_dsa"}
+    assert {(r["split"], r["target"]) for r in manifest["effective_rows"]} == {("train", 0), ("train", 1)}
+    text = (tmp_path / "ds" / "manifest.md").read_text()
+    assert "Background reweighted to the signal's `pt`" in text and "## Effective rows" in text
+    df = _load(tmp_path / "ds")
+    for sp, part in df.groupby("split"):                                         # classes still balanced
+        for target, cls in part.groupby("target"):
+            if cls["train_weight"].sum() > 0:
+                assert cls["train_weight"].sum() == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        bad = load_config(overrides={"dataset": {"weights": {"reweight": {"variable": "no_such_column"}}}})
+        datasets.build(summary, bad, str(tmp_path / "bad"), log=lambda *a: None)

@@ -95,6 +95,18 @@ dataset:
     signal_sample_negatives_fraction: 0.25
     # Scale so that signal and background each sum to 1 in each split.
     balance_classes: true
+    # Reweight the background so its distribution of one skim column matches
+    # the signal's, e.g. pt, so the tagger cannot separate on the kinematics
+    # of the signal model. Per bin: (signal fraction) / (background fraction),
+    # from the train split, applied to both splits. The background samples and
+    # the signal-sample negatives are reweighted separately and keep their
+    # totals (per split and pair type). Bins without signal get weight 0.
+    # The manifest reports the cost in effective rows.
+    reweight:
+      variable: null       # a skim column, e.g. pt; null = off
+      bins: 20             # number (over the 0.5-99.5% range, log-spaced for pt) or a list of edges
+      per_pair_type: true  # separate factors for pat_pat, pat_dsa, dsa_dsa
+      max_factor: 50       # cap on the per-bin factor; null = no cap
   # Optional cap on background candidates per dataset per split (random but
   # reproducible, by split_u); null = keep all. Weights are rescaled so the
   # dataset total is unchanged.

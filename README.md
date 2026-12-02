@@ -232,8 +232,13 @@ From the skims, per `dataset` in `config.yaml`:
   `sample_weight` (each dataset sums to 1), and a default `train_weight`:
   signal samples equal, background by cross section, signal-sample negatives
   25 % of the background total, each class summing to 1 per split.
+- **Reweighting** (`weights.reweight`, off by default): the background is
+  reweighted so its distribution of one column (e.g. `pt`) matches the
+  signal's, per pair type, with factors from the train split. The tagger then
+  can't separate on that column; bins without signal get weight 0.
 - Output: `train.parquet`, `validation.parquet`, `manifest.json/.md` (counts per
-  dataset, split, class and pair type).
+  dataset, split, class and pair type, effective rows per split and class, and
+  what the reweighting did).
 
 ### Examination (`examine_datasets.py`)
 
