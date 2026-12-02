@@ -35,8 +35,10 @@ dimutagger/
   plotting.py             shape plots, signal efficiency, cutflow and ancestor tables
   datasets.py             skims -> train.parquet / validation.parquet
   examine.py              feature shapes, single-feature AUC ranking, correlations
+  explore.py              skims read back: histograms by group, with and without cuts, cut tables
 scripts/                  make_fileset, inspect_file, run, plot, build_datasets, examine_datasets
 notebooks/coffea_casa.ipynb   the whole chain on coffea-casa
+notebooks/explore_skims.ipynb histograms of the skims, with and without cuts (step 2)
 tests/                    pytest on synthetic LLPNanoAOD files
 ```
 
@@ -241,6 +243,19 @@ background) and train-vs-validation KS distance per class. Plots: signal vs
 background, train vs validation, for the best features by AUC (or a given
 list), and weighted correlation matrices.
 
+### Exploring the skims (`explore_skims.ipynb`)
+
+[`notebooks/explore_skims.ipynb`](notebooks/explore_skims.ipynb) reads a run's
+skims back (through its `summary.json`, from EOS with the token) and draws
+histograms of any skim column: by truth label, sample, process or pair type,
+without and with cuts, one selection through a sequence of cuts, and the
+background stacked by process for the run's luminosity. It also gives cut
+tables per group. Cuts are pandas expressions on skim columns, as in
+`dataset.preselection`. Weights: unit-area shapes (genWeight), candidate counts,
+or expected candidates (lumi · xs / sumw · genWeight). The functions are in
+`dimutagger/explore.py`, for use in any notebook. It needs no Dask workers;
+`MAX_ROWS_PER_DATASET` and `COLUMNS` keep memory down on full samples.
+
 ## Tests
 
 ```bash
@@ -257,7 +272,8 @@ histograms, the datasets' targets/splits/weights, the examination, sample
 filesets from SIDM's real YAMLs, the futures and Dask executors (workers
 without the repository, and a scheduler process without dimutagger or sidm), the
 one-line Dask progress, skims written to and read back from a fake EOS area
-through a fake XRootD client (the token never saved), and the notebook end to end.
+through a fake XRootD client (the token never saved), the skim exploration
+functions, and both notebooks end to end.
 
 ## Checks on real files
 
