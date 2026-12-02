@@ -127,6 +127,8 @@ python3 scripts/examine_datasets.py datasets/test
 On coffea-casa, run `run.py --executor dask` (scheduler `tls://localhost:8786`)
 with a `--skim-dest` the workers can write (an EOS area, see below), or use
 [`notebooks/coffea_casa.ipynb`](notebooks/coffea_casa.ipynb), which runs all of the above.
+The notebook's `MAX_FILES` can also differ per sample, e.g. `{"QCD_*": 10, "*": 1}`
+(the first matching pattern wins).
 Without a skim destination the run still gives the histograms, cutflow and
 plots, but no training datasets. Outside coffea-casa,
 `make_fileset.py --redirector root://cmseos.fnal.gov/` replaces the
@@ -216,7 +218,11 @@ Each leg's gen muon is walked up the mother chain. A candidate gets the first la
   `cos_alpha_xy`, `shared_segments`, ...), both legs (`mu1_*`, `mu2_*`,
   including refitted-track variables `mu*_refit_*`), triggers (`HLT_*`,
   `trigger_any`), truth (`label`, `mu*_gen_*`, `gen_lxy`), `weight`
-  (genWeight), `split_u`, and the dataset metadata.
+  (genWeight), `split_u`, and the dataset metadata. By default every candidate
+  is written. `skim.preselection` (e.g. `["trigger_any == 1"]`) writes only the
+  candidates passing it, which keeps large background runs small (QCD loses
+  ~99 % to the trigger); histograms and the cutflow still count every
+  candidate, `skim_rows` the ones written.
 
 ### Training and validation datasets (`build_datasets.py`)
 

@@ -62,6 +62,11 @@ skim:
   # is read when the processor is created and never written to the outputs.
   # scripts/run.py and build_datasets.py --skim-token-file override this.
   token_file: null
+  # Candidates written to the skims: pandas expressions on skim columns, all
+  # ANDed (as dataset.preselection), e.g. ["trigger_any == 1"] for large
+  # background runs. Histograms and the cutflow still count every candidate;
+  # the cutflow's skim_rows counts the ones written. [] = every candidate.
+  preselection: []
 
 dataset:
   # scripts/build_datasets.py: skims -> train.parquet / validation.parquet.

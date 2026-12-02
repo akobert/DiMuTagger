@@ -350,7 +350,8 @@ def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, stor
     manifest = {
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "dimutagger_commit": git_commit(REPO_DIR),
-        "inputs": {"tag": summary.get("tag"), "skim_dir": skim_dir, "versions": summary.get("versions")},
+        "inputs": {"tag": summary.get("tag"), "skim_dir": skim_dir, "versions": summary.get("versions"),
+                   "skim_preselection": skim_preselection(summary)},
         "config": {"dataset": cfg["dataset"], "split": cfg["split"]},
         "outputs": outputs,
         "datasets": per_dataset,
@@ -374,6 +375,11 @@ def counts_table(df):
             for idx, row in table.iterrows()]
 
 
+def skim_preselection(summary):
+    """The skim.preselection the run wrote its skims with ([] if none or unknown)."""
+    return list(((summary.get("config") or {}).get("skim") or {}).get("preselection") or [])
+
+
 def effective_rows(df, weight="train_weight"):
     """Rows and effective rows, (sum w)^2 / sum w^2, per split and target."""
     out = []
@@ -394,6 +400,9 @@ def manifest_markdown(manifest):
                  manifest["config"]["dataset"]["preselection"] or "none",
                  manifest["config"]["split"]["validation_fraction"],
                  weights["signal"], weights["background"], weights["signal_sample_negatives_fraction"])]
+    skim_pre = manifest["inputs"].get("skim_preselection")
+    if skim_pre:
+        lines[-1] += " Skims written with preselection %s." % skim_pre
     rw = weights.get("reweight") or {}
     if rw.get("variable"):
         lines[-1] += (" Background reweighted to the signal's `%s` (%s bins%s, factors capped at %s)." % (

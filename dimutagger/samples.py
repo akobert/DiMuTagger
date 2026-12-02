@@ -84,9 +84,24 @@ def luminosity(era):
         return None
 
 
+def max_files_for(sample, max_files):
+    """Files to take for `sample` (None or 0: all).
+
+    `max_files` is one count for every sample, or {fnmatch pattern: count}
+    where the first matching pattern wins, e.g. ``{"QCD_*": 10, "*": 1}``.
+    """
+    if not isinstance(max_files, dict):
+        return max_files
+    for pattern, count in max_files.items():
+        if fnmatch.fnmatchcase(sample, pattern):
+            return count
+    raise ValueError("no max_files pattern matches sample %s; add a '*' entry" % sample)
+
+
 def build_fileset(groups, max_files=None, redirector=None, sample_patterns=None):
     """Fileset {sample: {"files": {path: "Events"}, "metadata": {...}}}.
 
+    `max_files`: per sample, one count or {pattern: count} (``max_files_for``).
     `redirector` replaces ``root://xcache//`` (coffea-casa) in every path, e.g.
     ``root://cmseos.fnal.gov//`` on LPC. `sample_patterns` further restricts
     sample names (fnmatch). Returns (fileset, problems).
@@ -105,7 +120,9 @@ def build_fileset(groups, max_files=None, redirector=None, sample_patterns=None)
                     gname, pattern, group["location_cfg"], group["ntuple_version"]))
         if not names:
             continue
-        part = make_fileset(names, group["ntuple_version"], max_files=max_files or -1,
+        counts = {name: max_files_for(name, max_files) for name in names}
+        most = -1 if not all(counts.values()) else max(counts.values())
+        part = make_fileset(names, group["ntuple_version"], max_files=most,
                             location_cfg=group["location_cfg"], census_skip=group.get("census_skip"))
         lumi = luminosity(group["era"])
         for sample, entry in part.items():
@@ -113,6 +130,8 @@ def build_fileset(groups, max_files=None, redirector=None, sample_patterns=None)
                 problems.append("sample %s claimed by two groups (kept the first)" % sample)
                 continue
             files = list(entry["files"])
+            if counts.get(sample):
+                files = files[:counts[sample]]
             if redirector:
                 files = [f.replace(XCACHE, redirector.rstrip("/") + "//", 1) for f in files]
             if not files:

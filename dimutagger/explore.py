@@ -44,6 +44,9 @@ def load(summary, datasets=None, roles=None, columns=None, max_rows_per_dataset=
          storage_options=None, token_file=None, seed=0, log=print):
     """The skims of a run as one DataFrame, with ``xsec_weight``, ``scale`` and ``pair_name`` added.
 
+    ``attrs``: ``lumi_fb`` and ``skim_preselection`` (the cut the skims were
+    written with: candidates failing it are not in the skims at all).
+
     `summary`: summary.json (path or dict) from scripts/run.py or the
     coffea-casa notebook. `datasets`: fnmatch patterns on dataset names;
     `roles`: e.g. ``["signal", "background"]``. `columns`: read only these
@@ -94,6 +97,9 @@ def load(summary, datasets=None, roles=None, columns=None, max_rows_per_dataset=
     out["pair_name"] = out["pair_type"].map(PAIR_NAMES).fillna("?")
     for col in ("dataset", "process", "role", "era", "label", "pair_name"):
         out[col] = out[col].astype("category")
+    from .datasets import skim_preselection
+
+    out.attrs["skim_preselection"] = skim_preselection(summary)
     lumis = {summary["datasets"][n]["metadata"].get("lumi_pb") for n in names} - {None}
     out.attrs["lumi_fb"] = lumis.pop() / 1000.0 if len(lumis) == 1 else None
     return out

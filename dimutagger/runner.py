@@ -16,8 +16,11 @@ def load_fileset(fileset, groups=None, roles=None, processes=None, datasets=None
 
     `groups`, `roles`, `processes` match the metadata exactly; `datasets` are
     fnmatch patterns on the dataset (SIDM sample) name. `max_files` keeps the
-    first N files of each dataset.
+    first N files of each dataset: one N, or {pattern: N} (first match wins,
+    see ``samples.max_files_for``).
     """
+    from .samples import max_files_for
+
     if isinstance(fileset, (str, os.PathLike)):
         with open(fileset) as handle:
             fileset = json.load(handle)
@@ -38,8 +41,9 @@ def load_fileset(fileset, groups=None, roles=None, processes=None, datasets=None
             continue
         if datasets and not any(fnmatch.fnmatchcase(name, pat) for pat in datasets):
             continue
-        if max_files:
-            entry["files"] = dict(list(entry["files"].items())[:max_files])
+        n = max_files_for(name, max_files)
+        if n:
+            entry["files"] = dict(list(entry["files"].items())[:n])
         out[name] = entry
     return out
 

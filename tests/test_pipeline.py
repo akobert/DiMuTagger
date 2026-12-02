@@ -197,3 +197,45 @@ def test_inspect_file(synthetic_fileset, tmp_path):
     assert reports[0]["problems"] == [] and "v2" in reports[0]["version_guess"]
     assert reports[1]["problems"] == ["PatMuonVertex: 1 bad_leg2"] and "v1" in reports[1]["version_guess"]
     assert "hitsInFrontOfVert1" in reports[1]["collections"]["PatMuonVertex"]["missing"]
+
+
+def test_skim_preselection(synthetic_fileset, iterative_run, tmp_path):
+    """skim.preselection: only passing candidates are written; histograms and the cutflow see them all."""
+    import pandas as pd
+
+    from dimutagger import datasets, runner
+    from dimutagger.config import load_config
+    from dimutagger.processor import DiMuProcessor, skim_mask
+
+    cfg = load_config(overrides={"skim": {"preselection": ["trigger_any == 1", "pt > 0"]}})
+    fileset = runner.load_fileset(synthetic_fileset)
+    proc = DiMuProcessor(cfg, skim_dest=str(tmp_path / "skims"))
+    result = runner.run(fileset, proc, runner.make_executor("iterative"), chunksize=2)
+    record = runner.result_record(result, fileset, cfg, tag="pre", skim_dest=str(tmp_path / "skims"))
+    runner.save(record, str(tmp_path / "out" / "hists.coffea"))
+    ref = iterative_run["record"]["output"]
+    for name, out in result["output"].items():
+        written = sum(len(pd.read_parquet(f)) for f in out["skim_files"])
+        assert out["cutflow"]["skim_rows"] == written
+        full = sum(len(pd.read_parquet(f)) for f in ref[name]["skim_files"])
+        assert written <= full
+        for f in out["skim_files"]:
+            assert (pd.read_parquet(f, columns=["trigger_any"])["trigger_any"] == 1).all()
+        cut = {k: v for k, v in out["cutflow"].items() if k != "skim_rows"}
+        assert cut == {k: v for k, v in ref[name]["cutflow"].items() if k != "skim_rows"}
+        assert out["hists"]["mass"] == ref[name]["hists"]["mass"]
+    total_ref = sum(o["cutflow"]["skim_rows"] for o in ref.values())
+    assert 0 < sum(o["cutflow"]["skim_rows"] for o in result["output"].values()) < total_ref
+    summary = datasets.load_summary(str(tmp_path / "out" / "summary.json"))
+    assert datasets.skim_preselection(summary) == ["trigger_any == 1", "pt > 0"]
+    manifest = datasets.build(summary, cfg, str(tmp_path / "ds"), log=lambda *a: None)
+    assert "Skims written with preselection" in (tmp_path / "ds" / "manifest.md").read_text()
+    assert manifest["inputs"]["skim_preselection"] == ["trigger_any == 1", "pt > 0"]
+
+    cols = {"pt": np.array([1.0, 5.0]), "dataset": np.array(["a", "b"])}
+    assert skim_mask(cols, ["pt > 2"]).tolist() == [False, True]
+    assert skim_mask(cols, ["dataset in ['a']"]).tolist() == [True, False]
+    with pytest.raises(ValueError):
+        skim_mask(cols, ["no_such_column > 1"])
+    with pytest.raises(ValueError):
+        load_config(overrides={"skim": {"preselection": "trigger_any == 1"}})   # a list, not a string

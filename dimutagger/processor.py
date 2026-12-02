@@ -197,6 +197,7 @@ class DiMuProcessor(processor.ProcessorABC):
         self.hlt_paths = list(config["event"]["hlt_paths"])
         self.split_seed = int(config["split"]["seed"])
         self.skim_dest = skim_dest if skim_dest is not None else config["skim"]["dest"]
+        self.skim_preselection = list(config["skim"].get("preselection") or [])
         self.skim_storage_options = dict(
             skim_storage_options if skim_storage_options is not None else config["skim"]["storage_options"])
         token_file = skim_token_file if skim_token_file is not None else config["skim"].get("token_file")
@@ -281,8 +282,9 @@ class DiMuProcessor(processor.ProcessorABC):
 
         if self.skim_dest and len(c["evt"]):
             table = self._skim_table(events, md, c, d, legs, t1, t2, labels, codes, same_muon, weight, gen_lxy)
-            out["skim_files"].add(self._write_skim(table, md))
-            cut["skim_rows"] = len(c["evt"])
+            if table is not None:
+                out["skim_files"].add(self._write_skim(table, md))
+            cut["skim_rows"] = 0 if table is None else len(table)
         return {dataset: out}
 
     def postprocess(self, accumulator):
@@ -468,6 +470,11 @@ class DiMuProcessor(processor.ProcessorABC):
         cols["dataset"] = np.full(n, md["dataset"], dtype=object).astype(str)
         for name in METADATA_COLUMNS:
             cols[name] = np.full(n, str(md.get(name, "")), dtype=object).astype(str)
+        if self.skim_preselection:
+            keep = skim_mask(cols, self.skim_preselection)
+            if not keep.any():
+                return None              # nothing to write (awkward also cannot zip empty string columns)
+            cols = {k: np.asarray(a)[keep] for k, a in cols.items()}
         return ak.zip({k: ak.Array(np.asarray(a)) for k, a in cols.items()}, depth_limit=1)
 
     def _write_skim(self, table, md):
@@ -479,3 +486,21 @@ class DiMuProcessor(processor.ProcessorABC):
                            "%s_%d-%d.parquet" % (stem, md["entrystart"], md["entrystop"]))
         storage.write_bytes(url, storage.parquet_bytes(table), self.skim_storage_options, self._skim_token)
         return url
+
+
+def skim_mask(cols, expressions):
+    """Rows of a skim table ({column: array}) passing every expression (pandas eval, like dataset.preselection).
+
+    Each expression is evaluated on a frame of only the columns it names.
+    """
+    import pandas as pd
+
+    n = len(next(iter(cols.values())))
+    mask = np.ones(n, dtype=bool)
+    for expr in expressions:
+        names = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr)) & set(cols)
+        if not names:
+            raise ValueError("skim.preselection %r names no skim column" % expr)
+        frame = pd.DataFrame({k: np.asarray(cols[k]) for k in names})
+        mask &= np.asarray(frame.eval(expr), dtype=bool)
+    return mask

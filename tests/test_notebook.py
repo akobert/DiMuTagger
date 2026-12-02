@@ -19,7 +19,7 @@ def test_coffea_casa_notebook(synthetic_fileset, tmp_path, monkeypatch):
     overrides = {"FILESET": synthetic_fileset, "EXECUTOR": "iterative", "CHUNKSIZE": 2, "MAXCHUNKS": None,
                  "MAX_FILES": None, "SAMPLES": None, "SKIM_DEST": str(tmp_path / "skims"), "SKIM_TOKEN_FILE": None,
                  "OUTPUT": str(tmp_path / "out" / "hists.coffea"), "DATASETS_OUT": str(tmp_path / "ds"),
-                 "DATASET_PRESELECTION": None, "DATASET_WEIGHTS": None}
+                 "DATASET_PRESELECTION": None, "DATASET_WEIGHTS": None, "SKIM_PRESELECTION": None}
     code = [cell for cell in nb["cells"] if cell["cell_type"] == "code"]
 
     def execute(cells, overrides):

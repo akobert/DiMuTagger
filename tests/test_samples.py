@@ -42,6 +42,25 @@ def test_build_fileset_metadata():
     assert sig["xs_pb"] is None and sig["role"] == "signal" and not sig["is_data"]
 
 
+def test_max_files_per_sample(synthetic_fileset):
+    from dimutagger import runner
+
+    assert samples.max_files_for("TTJets", 3) == 3 and samples.max_files_for("TTJets", None) is None
+    per = {"QCD_*": 10, "4Mu_*": 1, "*": 2}
+    assert [samples.max_files_for(n, per) for n in ("QCD_Pt50To80", "4Mu_500GeV_1p2GeV_9p6mm", "WW")] == [10, 1, 2]
+    with pytest.raises(ValueError):
+        samples.max_files_for("WW", {"QCD_*": 10})
+    groups = samples.select_groups(samples.load_samples(), names=["ttbar", "qcd_muenriched", "sidm_4mu"])
+    fileset, problems = samples.build_fileset(groups, max_files={"QCD_*": 3, "TTJets": None, "*": 1},
+                                              sample_patterns=["TTJets", "QCD_Pt50To80", "4Mu_500GeV_1p2GeV_9p6mm"])
+    assert problems == []
+    assert len(fileset["QCD_Pt50To80"]["files"]) == 3 and len(fileset["4Mu_500GeV_1p2GeV_9p6mm"]["files"]) == 1
+    assert len(fileset["TTJets"]["files"]) > 3                                  # None: every file
+    assert fileset["QCD_Pt50To80"]["metadata"]["nfiles"] == 3
+    loaded = runner.load_fileset(synthetic_fileset, max_files={"QCD_*": 1, "*": None})
+    assert all(len(e["files"]) == 1 for e in loaded.values())
+
+
 def test_make_fileset_script(tmp_path):
     out = tmp_path / "fs.json"
     log = run_script("make_fileset.py", "--tag", "t", "--groups", "data_2018", "--max-files", 1, "--output", out)
