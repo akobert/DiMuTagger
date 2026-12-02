@@ -233,9 +233,43 @@ def probe_destination(dest, storage_options=None, client=None, token_file=None):
     return client.submit(probe, pure=False).result()
 
 
+def bad_file_errors():
+    """Exceptions that mark an input file as unreadable or corrupt, for ``run(skipbadfiles=True)``.
+
+    coffea's own ``skipbadfiles=True`` skips only OSError (a file that cannot be
+    opened). A corrupt basket fails later, when decompressed or deserialised:
+    cramjam's DecompressionError (lz4, zstd, lzma through cramjam), lzma.LZMAError,
+    zlib.error, uproot's DeserializationError.
+    """
+    import lzma
+    import zlib
+
+    errors = [OSError, lzma.LZMAError, zlib.error]
+    try:
+        import cramjam
+
+        errors.append(cramjam.DecompressionError)
+    except (ImportError, AttributeError):
+        pass
+    try:
+        from uproot.deserialization import DeserializationError
+
+        errors.append(DeserializationError)
+    except ImportError:
+        pass
+    return tuple(errors)
+
+
 def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None,
         skipbadfiles=False, savemetrics=True, progress="auto"):
-    """Run the processor; return {"output", "metrics"}.
+    """Run the processor; return {"output", "metrics", "skipped_files"}.
+
+    `skipbadfiles`: True skips input files that cannot be opened or are
+    corrupt (``bad_file_errors``) once coffea's retries are used up, instead of
+    stopping the run; or a tuple of exception types. Their events count
+    nowhere, so ``sumw`` stays consistent. ``skipped_files``: per dataset, the
+    files that gave no output (unreadable, corrupt or empty); computed only
+    without `maxchunks`, which leaves files out on purpose.
 
     `progress`, for the Dask executor: "line" shows only the current stage on
     one line, replaced in place (``progress.one_line``); "rich" keeps coffea's
@@ -256,7 +290,7 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
         schema=DiMuSchema,
         chunksize=chunksize,
         maxchunks=maxchunks,
-        skipbadfiles=skipbadfiles,
+        skipbadfiles=bad_file_errors() if skipbadfiles is True else skipbadfiles,
         savemetrics=savemetrics,
     )
     line = progress == "line" or (progress == "auto" and in_kernel())
@@ -266,7 +300,20 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
         output, metrics = result
     else:
         output, metrics = result, None
-    return {"output": output, "metrics": metrics}
+    return {"output": output, "metrics": metrics,
+            "skipped_files": None if maxchunks is not None else files_without_output(fileset, output)}
+
+
+def files_without_output(fileset, output):
+    """{dataset: [input files that gave no output]} (only datasets with some)."""
+    out = {}
+    for name, entry in fileset.items():
+        files = entry["files"] if isinstance(entry, dict) else entry
+        done = set((output or {}).get(name, {}).get("files", ()))
+        missed = sorted(set(files) - done)
+        if missed:
+            out[name] = missed
+    return out
 
 
 def result_record(run_result, fileset, config, **extra):
@@ -277,6 +324,7 @@ def result_record(run_result, fileset, config, **extra):
         "output": run_result["output"],
         "metrics": run_result.get("metrics"),
         "metadata": {name: dict(entry.get("metadata", {})) for name, entry in fileset.items()},
+        "skipped_files": run_result.get("skipped_files"),
         "config": config,
         "versions": {"coffea": getattr(coffea, "__version__", "unknown"), "sidm_commit": sidm_commit()},
     }
@@ -296,9 +344,11 @@ def summary(record):
             "cutflow": {k: int(v) for k, v in res["cutflow"].items()},
             "missing": sorted(res["missing"]),
             "skim_files": sorted(res["skim_files"]),
+            "files_processed": len(res.get("files", ())),
         }
     return {"datasets": out, "config": record.get("config"), "skim_dest": record.get("skim_dest"),
-            "tag": record.get("tag"), "versions": record.get("versions")}
+            "tag": record.get("tag"), "versions": record.get("versions"),
+            "skipped_files": record.get("skipped_files")}
 
 
 def sidm_commit():

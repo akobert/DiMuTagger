@@ -9,6 +9,7 @@ Output of ``process`` (accumulated over chunks by coffea)::
         "sumw_runs": float,   # Runs-tree genEventSumw (cross-check only)
         "nevents":   int,
         "skim_files": set of str,
+        "files":     set of str,  # input files that gave output (runner.run lists the others)
         "missing":   set of str,  # branches/collections absent from the files
     }}
 
@@ -216,6 +217,7 @@ class DiMuProcessor(processor.ProcessorABC):
             "sumw_runs": 0.0,
             "nevents": 0,
             "skim_files": set(),
+            "files": {md["filename"]} if md.get("filename") else set(),
             "missing": set(),
         }
         cut, hists, missing = out["cutflow"], out["hists"], out["missing"]

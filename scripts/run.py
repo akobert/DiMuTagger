@@ -43,7 +43,8 @@ def parse_args(argv=None):
     parser.add_argument("--process", nargs="+", help="only datasets of these processes")
     parser.add_argument("--dataset", nargs="+", help="only datasets whose name matches these globs")
     parser.add_argument("--config", help="config YAML (default config.yaml)")
-    parser.add_argument("--skipbadfiles", action="store_true", help="skip files that fail to open")
+    parser.add_argument("--skipbadfiles", action="store_true",
+                        help="skip input files that cannot be opened or are corrupt (listed at the end)")
     parser.add_argument("--tag", help="output tag (default: fileset file name)")
     parser.add_argument("--output", help="output file (default outputs/<tag>/hists.coffea)")
     return parser.parse_args(argv)
@@ -86,6 +87,10 @@ def main(argv=None):
         if out[name]["missing"]:
             print("    missing in input: %d branches/collections (see cutflow.md from plot.py)" %
                   len(out[name]["missing"]))
+    for name, files in sorted((result.get("skipped_files") or {}).items()):
+        print("WARNING: %s: %d input file(s) gave no output (unreadable, corrupt or empty):" % (name, len(files)))
+        for f in files:
+            print("    " + f)
     rel = os.path.relpath(output)
     print("\nsaved %s and summary.json (%.1f s)" % (output if rel.startswith("..") else rel, record["wall_time"]))
     return 0

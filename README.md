@@ -128,7 +128,12 @@ On coffea-casa, run `run.py --executor dask` (scheduler `tls://localhost:8786`)
 with a `--skim-dest` the workers can write (an EOS area, see below), or use
 [`notebooks/coffea_casa.ipynb`](notebooks/coffea_casa.ipynb), which runs all of the above.
 The notebook's `MAX_FILES` can also differ per sample, e.g. `{"QCD_*": 10, "*": 1}`
-(the first matching pattern wins).
+(the first matching pattern wins). With `SKIP_BAD_FILES` (notebook, default on) or
+`run.py --skipbadfiles`, input files that cannot be opened or are corrupt are
+skipped instead of stopping the run, and listed at the end and in `summary.json`
+(`skipped_files`). coffea's own option skips only files that fail to open; a
+corrupt basket fails later, in decompression, and is now covered too
+(`runner.bad_file_errors`). Skipped files count nowhere, `sumw` included.
 Without a skim destination the run still gives the histograms, cutflow and
 plots, but no training datasets. Outside coffea-casa,
 `make_fileset.py --redirector root://cmseos.fnal.gov/` replaces the
@@ -210,8 +215,9 @@ Each leg's gen muon is walked up the mother chain. A candidate gets the first la
   ancestor tables; plus the cutflow, `sumw` and missing branches.
 - `summary.json`: per-dataset metadata, `sumw` (genWeight sum over the events
   in the files, the normalisation as in SIDM), `sumw_runs` (Runs tree, a
-  cross-check only: SIDM's census found it undercounts in some signal files)
-  and skim file list.
+  cross-check only: SIDM's census found it undercounts in some signal files),
+  files processed, skim file list, and the input files that gave no output
+  (`skipped_files`, runs without `--maxchunks`).
 - Skims (`<skim dest>/<dataset>/<file>_<start>-<stop>.parquet`): one parquet
   file per chunk, one row per candidate, ~300 columns: the
   vertex-table columns, derived quantities (`lxy_bs`, `lxy_bs_sig`, `mass`,
@@ -324,6 +330,10 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   decays from background. The legs' `etaErr`/`phiErr` exist only for DSA legs
   and `trkPt` only for PAT legs, so their NaN fractions follow the pair type;
   AUCs use the finite values only.
+
+- On coffea-casa (2026-12-02), `QCD_Pt-120To170 .../output_1002.root` failed
+  every retry with `DecompressionError('lzma data error')`: a corrupt basket.
+  Runs now skip and list such files.
 
 Still open:
 - coffea-casa's adaptive scaling once retired the only worker in the middle of a

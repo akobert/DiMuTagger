@@ -239,3 +239,43 @@ def test_skim_preselection(synthetic_fileset, iterative_run, tmp_path):
         skim_mask(cols, ["no_such_column > 1"])
     with pytest.raises(ValueError):
         load_config(overrides={"skim": {"preselection": "trigger_any == 1"}})   # a list, not a string
+
+
+def test_skip_bad_files(synthetic_fileset, iterative_run, tmp_path):
+    """skipbadfiles=True: corrupt or unreadable files are skipped and listed, the rest is unchanged."""
+    import cramjam
+    from coffea import processor
+
+    from dimutagger import runner
+    from dimutagger.config import load_config
+    from dimutagger.processor import DiMuProcessor
+
+    def corrupt_basket():                                   # the error seen on coffea-casa, wrapped as coffea does
+        try:
+            raise cramjam.DecompressionError("lzma data error")
+        except Exception as e:
+            raise Exception("Failed processing file: ...") from e
+
+    with pytest.warns(UserWarning, match="Skipping bad file"):
+        assert processor.Runner.automatic_retries(0, runner.bad_file_errors(), corrupt_basket) is None
+    with pytest.raises(Exception, match="Failed processing"):
+        processor.Runner.automatic_retries(0, (OSError,), corrupt_basket)     # coffea's skipbadfiles=True alone
+
+    fileset = runner.load_fileset(synthetic_fileset)
+    missing = str(tmp_path / "missing.root")
+    fileset[BKG]["files"][missing] = "Events"
+    cfg = load_config()
+    result = runner.run(fileset, DiMuProcessor(cfg), runner.make_executor("iterative"), chunksize=2,
+                        skipbadfiles=True)
+    assert result["skipped_files"] == {BKG: [missing]}
+    ref = iterative_run["record"]["output"]
+    def counts(output):                                     # skim_rows: this run writes no skims
+        return {n: {k: v for k, v in o["cutflow"].items() if k != "skim_rows"} for n, o in output.items()}
+
+    assert counts(result["output"]) == counts(ref)
+    summary = runner.summary(runner.result_record(result, fileset, cfg, tag="skip"))
+    assert summary["skipped_files"] == {BKG: [missing]} and summary["datasets"][BKG]["files_processed"] == 1
+    assert runner.files_without_output(fileset, ref) == {BKG: [missing]}
+    limited = runner.run(runner.load_fileset(synthetic_fileset), DiMuProcessor(cfg), runner.make_executor("iterative"),
+                         chunksize=2, maxchunks=1)
+    assert limited["skipped_files"] is None                 # with maxchunks files are left out on purpose
