@@ -260,6 +260,14 @@ def bad_file_errors():
     return tuple(errors)
 
 
+# coffea's Dask preprocessing opens only the files whose metadata it has not cached
+# (processor.executor.DEFAULT_METADATA_CACHE, kept for the whole Python session) and
+# merges their results in groups of up to 20; a group where no file opened raises this.
+# Every file failing to open in a group is likely when few files are left to open: in a
+# retry, or when a run is repeated in the same kernel after some files did not open.
+EMPTY_REDUCTION = "Empty list provided to reduction"
+
+
 def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None,
         skipbadfiles=False, savemetrics=True, progress="auto", retry_skipped=1, check_skipped=True,
         log=print):
@@ -274,16 +282,22 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
     having output if any of its chunks gave some, so a file that fails in only
     some of its chunks is not listed.
 
-    `retry_skipped`: with `skipbadfiles`, how many more passes run over the
-    files that gave no output (default 1), after the whole first pass. A file
-    that fails only for a while (an XRootD or cache hiccup) then still counts;
-    ``recovered_files`` lists, per dataset, the files that worked on a retry.
-    This matters most with the Dask executor: there coffea leaves retries to
-    Dask, which never sees a skipped file fail, so a file is skipped at its
-    first error.
-    `check_skipped`: open each file still without output and read every branch
-    (``check_file``; on the Dask workers with a Dask executor), giving
-    ``skip_reasons``: {file: None if it reads now, else {"error", "branch"}}.
+    After the whole first pass, `check_skipped` opens each file without output
+    and reads every branch (``check_file``; on the Dask workers with a Dask
+    executor), giving ``skip_reasons``: {file: None if it reads now, else
+    {"error", "branch"}}. Then, with `skipbadfiles`, up to `retry_skipped`
+    (default 1) more passes run over the files that read now (all files
+    without output if they were not checked). A file that fails only for a
+    while (an XRootD or cache hiccup) then still counts; ``recovered_files``
+    lists, per dataset, the files that worked on a retry. This matters most
+    with the Dask executor: there coffea leaves retries to Dask, which never
+    sees a skipped file fail, so a file is skipped at its first error. A retry
+    that fails as a whole is reported through `log` and leaves the first
+    pass's results as they were.
+
+    When coffea's Dask preprocessing fails with ``EMPTY_REDUCTION`` (see
+    there), a pass is run once more with no cached file metadata, so that the
+    files that open are preprocessed with those that do not.
     ``skipped_report`` turns all of this into lines to print. `log` gets one
     line before each of these steps.
 
@@ -303,22 +317,28 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
         raise ValueError("progress must be 'auto', 'line' or 'rich', not %r" % (progress,))
     line = progress == "line" or (progress == "auto" and in_kernel())
 
-    def one_pass(files, retry=False):
-        runner = processor.Runner(
-            executor=executor,
-            schema=DiMuSchema,
-            chunksize=chunksize,
-            maxchunks=maxchunks,
-            skipbadfiles=bad_file_errors() if skipbadfiles is True else skipbadfiles,
-            savemetrics=savemetrics,
-        )
-        with one_line() if line else contextlib.nullcontext():
-            try:
-                result = runner(files, processor_instance=processor_instance)
-            except ValueError as error:                     # a retry where every file fails to open again
-                if retry and "No chunks survived preprocessing" in str(error):
-                    return {}, None
+    def one_pass(files):
+        def call(**options):
+            runner = processor.Runner(
+                executor=executor,
+                schema=DiMuSchema,
+                chunksize=chunksize,
+                maxchunks=maxchunks,
+                skipbadfiles=bad_file_errors() if skipbadfiles is True else skipbadfiles,
+                savemetrics=savemetrics,
+                **options,
+            )
+            with one_line() if line else contextlib.nullcontext():
+                return runner(files, processor_instance=processor_instance)
+
+        try:
+            result = call()
+        except ValueError as error:
+            if EMPTY_REDUCTION not in str(error):
                 raise
+            log("Preprocessing every file again, with no cached metadata: none of a group of the files "
+                "coffea had to open opened")
+            result = call(metadata_cache={})
         return result if savemetrics else (result, None)
 
     output, metrics = one_pass(fileset)
@@ -326,25 +346,38 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
            "skip_reasons": None}
     if maxchunks is not None:
         return out
-    skipped, recovered = files_without_output(fileset, output), {}
+    skipped, recovered, reasons = files_without_output(fileset, output), {}, None
+    if skipped and check_skipped:
+        reasons = check_files([f for files in skipped.values() for f in files], executor, log=log,
+                              progress=progress)
     for _ in range(retry_skipped if skipbadfiles else 0):
-        if not skipped:
+        retry = {name: [f for f in files if reasons is None or reasons.get(f) is None]
+                 for name, files in skipped.items()}
+        retry = {name: files for name, files in retry.items() if files}
+        if not retry:
             break
-        log("Retrying %d input file(s) that gave no output" % sum(map(len, skipped.values())))
-        subset = only_files(fileset, skipped)
-        again, more = one_pass(subset, retry=True)
+        log("Retrying %d input file(s) that %s" % (sum(map(len, retry.values())),
+                                                    "gave no output" if reasons is None else "read now"))
+        subset = only_files(fileset, retry)
+        try:
+            again, more = one_pass(subset)
+        except Exception as error:                          # keep the first pass whatever happens here
+            log("WARNING: the retry failed, so these files stay without output: %s" % describe_error(error))
+            break
         output = processor.accumulate([output, again])
-        if savemetrics:
+        if savemetrics and more is not None:
             metrics = processor.accumulate([metrics, more])
         still = files_without_output(subset, again)
-        for name, files in skipped.items():
-            worked = sorted(set(files) - set(still.get(name, ())))
+        for name, files in retry.items():
+            worked = set(files) - set(still.get(name, ()))
             if worked:
-                recovered[name] = sorted(recovered.get(name, []) + worked)
-        skipped = still
-    out.update(output=output, metrics=metrics, skipped_files=skipped, recovered_files=recovered)
-    if skipped and check_skipped:
-        out["skip_reasons"] = check_files([f for files in skipped.values() for f in files], executor, log=log)
+                recovered[name] = sorted(recovered.get(name, []) + sorted(worked))
+                skipped[name] = [f for f in skipped[name] if f not in worked]
+        skipped = {name: files for name, files in skipped.items() if files}
+    if reasons is not None:
+        reasons = {f: reasons.get(f) for files in skipped.values() for f in files}
+    out.update(output=output, metrics=metrics, skipped_files=skipped, recovered_files=recovered,
+               skip_reasons=reasons)
     return out
 
 
@@ -399,19 +432,42 @@ def check_file(path, treename=TREE):
     return None
 
 
-def check_files(files, executor=None, log=print):
-    """{file: ``check_file(file)``}, on the Dask workers if `executor` has a client; None if that fails."""
+def check_files(files, executor=None, log=print, progress="auto"):
+    """{file: ``check_file(file)``}, on the Dask workers if `executor` has a client; None if that fails.
+
+    `progress` as in ``run`` ("auto", "line" or "rich"), for the Dask workers;
+    None shows none.
+    """
     client = getattr(executor, "client", None)
     log("Checking why %d input file(s) gave no output" % len(files))
     try:
         if client is not None:
-            results = client.gather(client.map(check_file, files, pure=False))
+            futures = client.map(check_file, files, pure=False)
+            if progress is not None:
+                try:
+                    _show_progress(futures, "Checking", "file", progress)
+                except Exception:                           # only the display; the results still come
+                    pass
+            results = client.gather(futures)
         else:
             results = [check_file(f) for f in files]
     except Exception as error:
         log("WARNING: could not check them: %s" % describe_error(error))
         return None
     return dict(zip(files, results))
+
+
+def _show_progress(futures, stage, unit, progress):
+    """Wait for Dask `futures` showing the progress as coffea does (one line in a notebook)."""
+    import contextlib
+
+    from coffea.processor import _dask
+
+    from .progress import in_kernel, one_line
+
+    line = progress == "line" or (progress == "auto" and in_kernel())
+    with one_line() if line else contextlib.nullcontext():
+        _dask.progress(futures, description="[green]%s" % stage, unit=unit)
 
 
 READS_NOW = "every branch reads now: a passing read error, or an error in the processing itself"

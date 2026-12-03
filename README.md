@@ -134,13 +134,14 @@ skipped instead of stopping the run, and listed at the end and in `summary.json`
 (`skipped_files`). coffea's own option skips only files that fail to open; a
 corrupt basket fails later, in decompression, and is now covered too
 (`runner.bad_file_errors`). Skipped files count nowhere, `sumw` included.
-With Dask, coffea makes no retry of its own for such a file, so after the whole
-run the files without output get one more pass (`runner.run(retry_skipped=1)`);
-those that work then are listed as `recovered_files`. Each file still without
-output is then opened on a worker and every branch read (`runner.check_file`),
-and the list at the end groups the files by the error found (with the branch
-for a corrupt basket), or says that the file reads now. These reasons are in
-`summary.json` too (`skip_reasons`).
+With Dask, coffea makes no retry of its own for such a file. So after the whole
+run each file without output is opened on a worker and every branch read
+(`runner.check_file`), and the files that read now get one more pass
+(`runner.run(retry_skipped=1)`); those that work then are listed as
+`recovered_files`. The list at the end groups the files still without output by
+the error found (with the branch for a corrupt basket), or says that the file
+reads now. These reasons are in `summary.json` too (`skip_reasons`). A retry
+that fails as a whole leaves the first pass's results as they were.
 Without a skim destination the run still gives the histograms, cutflow and
 plots, but no training datasets. Outside coffea-casa,
 `make_fileset.py --redirector root://cmseos.fnal.gov/` replaces the
@@ -369,6 +370,14 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   in earlier runs, but also the only `4Mu_500GeV_5p0GeV_40p0mm` file, which
   the day before gave 44k candidates, so that signal point dropped out. Runs now
   retry such files once and say why each one that still fails does.
+- The first version of that retry crashed the rerun of `bkg_lowpt`, first
+  pass included, with `ValueError: Empty list provided to reduction`. coffea's
+  Dask preprocessing opens only the files whose metadata it has not cached (in
+  the retry, the 3 that had not opened) and fails when none of a group of them
+  opens. The files are now checked before the retry and only those that read
+  are retried. When coffea fails that way anyway (also on a run repeated in the
+  same kernel), the pass is run again with no cached metadata, and a failed
+  retry leaves the first pass's results as they were.
 - In the same session the pod's memory (8 GiB limit) reached the limit for
   about 40 s, just after the dataset build: the examination, which loaded the
   whole dataset into a kernel already holding ~4 GB from the run. It now reads

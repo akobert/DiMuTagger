@@ -269,7 +269,7 @@ def test_skip_bad_files(synthetic_fileset, iterative_run, tmp_path):
     result = runner.run(fileset, DiMuProcessor(cfg), runner.make_executor("iterative"), chunksize=2,
                         skipbadfiles=True, log=logged.append)
     assert result["skipped_files"] == {BKG: [missing]} and result["recovered_files"] == {}
-    assert logged == ["Retrying 1 input file(s) that gave no output", "Checking why 1 input file(s) gave no output"]
+    assert logged == ["Checking why 1 input file(s) gave no output"]           # unreadable: not retried
     why = result["skip_reasons"][missing]
     assert why["error"].startswith("FileNotFoundError") and why["branch"] is None
     assert runner.skipped_report(result) == ["WARNING: %s: 1 input file(s) gave no output:" % BKG,
@@ -310,8 +310,9 @@ def test_retry_recovers_passing_failure(synthetic_fileset, iterative_run, tmp_pa
     fileset = runner.load_fileset(synthetic_fileset)
     logged = []
     result = runner.run(fileset, proc, executor, chunksize=100_000, skipbadfiles=True, log=logged.append)
-    assert os.path.exists(proc.marker) and logged == ["Retrying 1 input file(s) that gave no output"]
-    assert result["skipped_files"] == {} and result["skip_reasons"] is None
+    assert os.path.exists(proc.marker)
+    assert logged == ["Checking why 1 input file(s) gave no output", "Retrying 1 input file(s) that read now"]
+    assert result["skipped_files"] == {} and result["skip_reasons"] == {}
     assert result["recovered_files"] == {BKG: list(fileset[BKG]["files"])}
     assert runner.skipped_report(result) == ["%s: 1 input file(s) gave output only on a retry" % BKG]
 

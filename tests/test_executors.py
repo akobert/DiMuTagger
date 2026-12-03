@@ -157,3 +157,45 @@ def test_dask_scheduler_without_packages(split_cluster, synthetic_fileset, itera
     expected = ["dimutagger"] + (["sidm"] if not scheduler_had[1] else [])
     assert runner.ship_packages_to_scheduler(client) == expected        # a re-send replaces the earlier upload
     assert client.run_on_scheduler(importable) == [True, True]
+
+
+def test_dask_files_that_never_open(synthetic_fileset, iterative_run, tmp_path):
+    """Files that never open, with Dask: checked and not retried; the run keeps its results.
+
+    coffea's Dask preprocessing raises runner.EMPTY_REDUCTION when no file of a
+    group it has to open opens. Here that happens on a repeated run (the good
+    files' metadata is cached) and on a retry of only those files.
+    """
+    distributed = pytest.importorskip("distributed")
+    fileset = runner.load_fileset(synthetic_fileset)
+    bkg = next(name for name, entry in fileset.items() if entry["metadata"].get("role") == "background")
+    missing = sorted(str(tmp_path / name) for name in ("missing1.root", "missing2.root"))
+    for path in missing:
+        fileset[bkg]["files"][path] = "Events"
+    proc = DiMuProcessor(load_config())
+
+    def cutflows(output):
+        return {n: {k: v for k, v in o["cutflow"].items() if k != "skim_rows"} for n, o in output.items()}
+
+    ref = cutflows(iterative_run["record"]["output"])
+    with distributed.LocalCluster(n_workers=2, threads_per_worker=1, processes=True,
+                                  dashboard_address=None) as cluster, distributed.Client(cluster) as client:
+        executor = runner.make_executor("dask", client=client)
+        logs = []
+        for check in (True, True, False):
+            logs.append([])
+            result = runner.run(fileset, proc, executor, chunksize=2, skipbadfiles=True, progress="rich",
+                                check_skipped=check, log=logs[-1].append)
+            assert result["skipped_files"] == {bkg: missing} and result["recovered_files"] == {}
+            assert cutflows(result["output"]) == ref
+            if check:
+                assert all(result["skip_reasons"][f]["error"].startswith("FileNotFoundError") for f in missing)
+            else:
+                assert result["skip_reasons"] is None
+    again = "Preprocessing every file again, with no cached metadata: none of a group of the files coffea " \
+            "had to open opened"
+    checking = "Checking why 2 input file(s) gave no output"
+    assert logs[0] in ([checking], [again, checking])     # [again, ...] if an earlier test cached the good files
+    assert logs[1] == [again, checking]                    # now they are cached: only the missing ones to open
+    assert logs[2][:3] == [again, "Retrying 2 input file(s) that gave no output", again]
+    assert logs[2][3].startswith("WARNING: the retry failed, so these files stay without output: ValueError: ")
