@@ -102,11 +102,22 @@ def select_dataset(df, meta, sumw, cfg):
 
     Returns (frame with new columns, counts dict). Rows not used are dropped.
     """
-    ds = cfg["dataset"]
     counts = {"skim_rows": len(df)}
+    df, counts["after_preselection"] = _select_rows(df, meta, sumw, cfg)
+    if df is None:
+        return None, dict(counts, used=0)
+    _, df, more = _dataset_weights(df, meta, cfg)
+    counts.update(more)
+    return df, counts
+
+
+def _select_rows(df, meta, sumw, cfg):
+    """Preselection, target, split and xsec_weight: every step is per row, so `df` can be any part of a
+    dataset's skims (one file). Returns (frame or None if the role is not used, rows after the preselection)."""
+    ds = cfg["dataset"]
     for expr in ds["preselection"]:
         df = df.query(expr)
-    counts["after_preselection"] = len(df)
+    after_preselection = len(df)
     role = meta.get("role")
     label = df["label"].astype(str)
     if role == "signal":
@@ -120,7 +131,7 @@ def select_dataset(df, meta, sumw, cfg):
         df["target"] = np.int8(0)
         df["from_signal_sample"] = np.int8(0)
     else:
-        return None, dict(counts, used=0)
+        return None, after_preselection
     frac = float(cfg["split"]["validation_fraction"])
     df["split"] = np.where(df["split_u"].to_numpy() < frac, "validation", "train")
     xs, lumi = meta.get("xs_pb"), meta.get("lumi_pb")
@@ -128,16 +139,30 @@ def select_dataset(df, meta, sumw, cfg):
         df["xsec_weight"] = df["weight"].to_numpy(dtype=np.float64) * float(xs) * float(lumi) / sumw
     else:
         df["xsec_weight"] = np.nan
-    if role != "signal" and ds["max_background_rows_per_dataset"]:
+    return df, after_preselection
+
+
+def _dataset_weights(df, meta, cfg):
+    """Downsampling and sample_weight: they need all of a dataset's selected rows (only the columns
+    split, target, weight and xsec_weight are used).
+
+    Returns (keep mask over `df`, kept rows with weights rescaled and sample_weight, counts dict).
+    """
+    ds = cfg["dataset"]
+    counts = {}
+    keep = np.ones(len(df), dtype=bool)
+    if meta.get("role") != "signal" and ds["max_background_rows_per_dataset"]:
         keep, scale = _downsample(df, int(ds["max_background_rows_per_dataset"]), cfg["split"]["seed"],
                                   meta.get("sample", ""))
         counts["downsampled_away"] = int((~keep).sum())
         df = df[keep].copy()
         for col in ("weight", "xsec_weight"):
             df[col] = df[col].to_numpy(dtype=np.float64) * scale[keep]
+    else:
+        df = df.copy()
     df["sample_weight"] = _group_norm(df, np.ones(len(df), dtype=bool), ["target", "split"])
     counts["used"] = len(df)
-    return df, counts
+    return keep, df, counts
 
 
 def train_weights(df, cfg):
@@ -301,8 +326,13 @@ def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, stor
 
     `token_file`: file holding the EOS token for skims on a root:// EOS area
     (default ``cfg["skim"]["token_file"]``; not used with `skim_dir`).
+
+    Memory stays small whatever the size of the skims: they are read one file
+    at a time, the selected rows go to temporary files in ``<outdir>/.parts``,
+    and only the columns the weights need (LIGHT_COLUMNS) are kept for all
+    rows. The outputs are then written from the temporary files, one at a time.
     """
-    import pandas as pd
+    import shutil
 
     token_file = token_file if token_file is not None else cfg["skim"].get("token_file")
     token = storage.read_token(token_file) if (token_file and not skim_dir) else None
@@ -310,43 +340,25 @@ def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, stor
     names = sorted(summary["datasets"])
     if datasets:
         names = [n for n in names if any(fnmatch.fnmatchcase(n, p) for p in datasets)]
-    frames, per_dataset = [], {}
-    for name in names:
-        info = summary["datasets"][name]
-        meta = info["metadata"]
-        files = skim_files(summary, name, skim_dir)
-        if meta.get("role") not in ("signal",) + tuple(cfg["dataset"]["background_roles"]):
-            per_dataset[name] = {"role": meta.get("role"), "skipped": "role not used for training"}
-            continue
-        df = read_parquet(files, columns=columns, storage_options=storage_options, token=token) if files else None
-        if df is None:
-            per_dataset[name] = {"role": meta.get("role"), "skipped": "no skim rows", "files": len(files)}
-            log("  %-50s no skim rows" % name)
-            continue
-        df, counts = select_dataset(df, meta, float(info["sumw"]), cfg)
-        per_dataset[name] = dict(counts, role=meta.get("role"), files=len(files), sumw=float(info["sumw"]),
-                                 xs_pb=meta.get("xs_pb"))
-        log("  %-50s %8d skim rows -> %8d used" % (name, counts["skim_rows"], counts.get("used", 0)))
-        if df is not None and len(df):
-            frames.append(df)
-    if not frames:
-        raise RuntimeError("no candidates selected: check the skims, roles and dataset.preselection")
-    full = pd.concat(frames, ignore_index=True)
-    full["train_weight"], reweight = _train_weights(full, cfg)
-    for r in reweight or []:
-        if "skipped" in r:
-            log("  reweighting %s: skipped, %s" % (r["pair_type"], r["skipped"]))
-        else:
-            log("  reweighting %-8s %-24s effective rows %9.0f -> %9.0f, max factor %.3g" % (
-                r["pair_type"], r["group"], r["effective_rows_before"], r["effective_rows_after"], r["max_factor"]))
-
     os.makedirs(outdir, exist_ok=True)
-    outputs = {}
-    for split in SPLITS:
-        part = full[full["split"] == split].reset_index(drop=True)
-        path = os.path.join(outdir, "%s.parquet" % split)
-        part.to_parquet(path, index=False)
-        outputs[split] = path
+    tmp = os.path.join(outdir, ".parts")
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    try:
+        parts, keep, full, per_dataset = _select_all(summary, names, cfg, tmp, skim_dir, columns, storage_options,
+                                                     token, log)
+        full["train_weight"], reweight = _train_weights(full, cfg)
+        for r in reweight or []:
+            if "skipped" in r:
+                log("  reweighting %s: skipped, %s" % (r["pair_type"], r["skipped"]))
+            else:
+                log("  reweighting %-8s %-24s effective rows %9.0f -> %9.0f, max factor %.3g" % (
+                    r["pair_type"], r["group"], r["effective_rows_before"], r["effective_rows_after"],
+                    r["max_factor"]))
+        outputs = _write_splits(parts, keep, full, outdir)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    log("  peak memory of this Python process so far: %.2f GB" % _peak_memory_gb())
     manifest = {
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "dimutagger_commit": git_commit(REPO_DIR),
@@ -364,6 +376,168 @@ def build(summary, cfg, outdir, skim_dir=None, datasets=None, columns=None, stor
     with open(os.path.join(outdir, "manifest.md"), "w") as handle:
         handle.write(manifest_markdown(manifest))
     return manifest
+
+
+# Columns kept in memory for every selected row: what the weights, counts_table and effective_rows use.
+LIGHT_COLUMNS = ("split", "target", "from_signal_sample", "pair_type", "sample", "label", "weight", "xsec_weight")
+ROW_GROUP_ROWS = 100_000       # rows per parquet row group in train/validation.parquet
+
+
+def _select_all(summary, names, cfg, tmp, skim_dir, columns, storage_options, token, log):
+    """Read and select every dataset, one skim file at a time.
+
+    Returns (parts, keep, full, per_dataset): the temporary parquet files of
+    selected rows, in order; a mask over all their rows (False: downsampled
+    away); the light columns of the kept rows, with sample_weight and the
+    rescaled weights; per-dataset counts for the manifest.
+    """
+    import pandas as pd
+
+    variable = (cfg["dataset"]["weights"].get("reweight") or {}).get("variable")
+    light = list(LIGHT_COLUMNS) + ([variable] if variable and variable not in LIGHT_COLUMNS else [])
+    parts, keeps, kept, per_dataset = [], [], [], {}
+    for name in names:
+        info = summary["datasets"][name]
+        meta = info["metadata"]
+        files = skim_files(summary, name, skim_dir)
+        if meta.get("role") not in ("signal",) + tuple(cfg["dataset"]["background_roles"]):
+            per_dataset[name] = {"role": meta.get("role"), "skipped": "role not used for training"}
+            continue
+        sumw = float(info["sumw"])
+        counts = {"skim_rows": 0, "after_preselection": 0}
+        pieces = []
+        for f in files:
+            df = storage.read_parquet(f, columns=columns, storage_options=storage_options, token=token)
+            if not len(df):
+                continue
+            counts["skim_rows"] += len(df)
+            if variable and variable not in df:
+                raise ValueError("dataset.weights.reweight.variable %r is not a skim column" % variable)
+            df, n = _select_rows(df, meta, sumw, cfg)
+            counts["after_preselection"] += n
+            if df is None or not len(df):
+                continue
+            path = os.path.join(tmp, "%06d.parquet" % len(parts))
+            df.to_parquet(path, index=False)
+            parts.append(path)
+            pieces.append(df[light])
+            del df
+        if not counts["skim_rows"]:
+            per_dataset[name] = {"role": meta.get("role"), "skipped": "no skim rows", "files": len(files)}
+            log("  %-50s no skim rows" % name)
+            continue
+        rows = pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame({c: [] for c in light})
+        keep, rows, more = _dataset_weights(rows, meta, cfg)
+        counts.update(more)
+        per_dataset[name] = dict(counts, role=meta.get("role"), files=len(files), sumw=sumw, xs_pb=meta.get("xs_pb"))
+        log("  %-50s %8d skim rows -> %8d used" % (name, counts["skim_rows"], counts["used"]))
+        if pieces:
+            keeps.append(keep)
+            kept.append(rows)
+    if not parts or not sum(len(k) for k in kept):
+        raise RuntimeError("no candidates selected: check the skims, roles and dataset.preselection")
+    full = pd.concat(kept, ignore_index=True)
+    for col in ("sample", "label"):                     # few distinct values: much less memory
+        full[col] = full[col].astype("category")
+    return parts, np.concatenate(keeps), full, per_dataset
+
+
+def _write_splits(parts, keep, full, outdir):
+    """train.parquet and validation.parquet from the temporary files, with the weights from `full`."""
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    added = [pa.field("sample_weight", pa.float64()), pa.field("train_weight", pa.float64())]
+    schema = _unify_schemas([pq.read_schema(p).remove_metadata() for p in parts])
+    for field in added:
+        schema = schema.append(field) if field.name not in schema.names else schema
+    position = np.cumsum(keep) - 1                      # row in `full` of each kept row
+    values = {c: full[c].to_numpy(dtype=np.float64) for c in ("weight", "xsec_weight", "sample_weight",
+                                                               "train_weight")}
+    outputs = {s: os.path.join(outdir, "%s.parquet" % s) for s in SPLITS}
+    writers = {s: _SplitWriter(outputs[s], schema) for s in SPLITS}
+    try:
+        start = 0
+        for path in parts:
+            df = pd.read_parquet(path)
+            stop = start + len(df)
+            mask = keep[start:stop]
+            df = df[mask].reset_index(drop=True)
+            rows = position[start:stop][mask]
+            start = stop
+            for col, vals in values.items():
+                df[col] = vals[rows]
+            split = df["split"].to_numpy()
+            for s in SPLITS:
+                part = df[split == s]
+                if len(part):
+                    writers[s].add(_conform(pa.Table.from_pandas(part, preserve_index=False), schema))
+            del df
+    finally:
+        for writer in writers.values():
+            writer.close()
+    return outputs
+
+
+def _unify_schemas(schemas):
+    """One schema for all temporary files (e.g. int32 and int64 -> int64, like pandas.concat)."""
+    import pyarrow as pa
+
+    try:
+        return pa.unify_schemas(schemas, promote_options="permissive")
+    except TypeError:                                   # pyarrow < 14: no type promotion
+        return pa.unify_schemas(schemas)
+
+
+def _conform(table, schema):
+    """`table` with the columns and types of `schema` (missing columns as nulls)."""
+    import pyarrow as pa
+
+    cols = []
+    for field in schema:
+        if field.name in table.column_names:
+            col = table[field.name]
+            cols.append(col if col.type == field.type else col.cast(field.type))
+        else:
+            cols.append(pa.nulls(len(table), field.type))
+    return pa.Table.from_arrays(cols, schema=schema)
+
+
+class _SplitWriter:
+    """Parquet file written in row groups of about ROW_GROUP_ROWS rows."""
+
+    def __init__(self, path, schema):
+        import pyarrow.parquet as pq
+
+        self.writer = pq.ParquetWriter(path, schema)
+        self.tables, self.rows = [], 0
+
+    def add(self, table):
+        self.tables.append(table)
+        self.rows += len(table)
+        if self.rows >= ROW_GROUP_ROWS:
+            self.flush()
+
+    def flush(self):
+        import pyarrow as pa
+
+        if self.tables:
+            self.writer.write_table(pa.concat_tables(self.tables))
+        self.tables, self.rows = [], 0
+
+    def close(self):
+        self.flush()
+        self.writer.close()
+
+
+def _peak_memory_gb():
+    """Peak resident memory of this process (Linux: kB, macOS: bytes)."""
+    import resource
+    import sys
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / (1024.0 ** 3 if sys.platform == "darwin" else 1024.0 ** 2)
 
 
 def counts_table(df):

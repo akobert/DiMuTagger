@@ -142,3 +142,31 @@ def test_reweight_in_build(iterative_run, tmp_path):
     with pytest.raises(ValueError):
         bad = load_config(overrides={"dataset": {"weights": {"reweight": {"variable": "no_such_column"}}}})
         datasets.build(summary, bad, str(tmp_path / "bad"), log=lambda *a: None)
+
+
+@pytest.mark.parametrize("row_group_rows", [1, 100_000])
+def test_build_matches_in_memory(iterative_run, tmp_path, monkeypatch, row_group_rows):
+    """The file-by-file build writes what selecting each whole dataset in memory gives."""
+    import os
+
+    from dimutagger import datasets
+    from dimutagger.config import load_config
+
+    monkeypatch.setattr(datasets, "ROW_GROUP_ROWS", row_group_rows)
+    cfg = load_config(overrides={"dataset": {"max_background_rows_per_dataset": 1,
+                                             "weights": {"background": "equal", "reweight": {"variable": "pt"}}}})
+    summary = datasets.load_summary(str(iterative_run["summary"]))
+    manifest = datasets.build(summary, cfg, str(tmp_path / "ds"), log=lambda *a: None)
+    assert sorted(os.listdir(tmp_path / "ds")) == ["manifest.json", "manifest.md", "train.parquet",
+                                                   "validation.parquet"]          # temporary files removed
+    frames = []
+    for name, info in sorted(summary["datasets"].items()):
+        df, _ = datasets.select_dataset(datasets.read_parquet(info["skim_files"]), info["metadata"],
+                                        float(info["sumw"]), cfg)
+        if df is not None and len(df):
+            frames.append(df)
+    full = pd.concat(frames, ignore_index=True)
+    full["train_weight"] = datasets.train_weights(full, cfg)
+    for split in datasets.SPLITS:
+        expected = full[full["split"] == split].reset_index(drop=True)
+        pd.testing.assert_frame_equal(pd.read_parquet(manifest["outputs"][split]), expected)

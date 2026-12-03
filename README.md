@@ -251,6 +251,11 @@ From the skims, per `dataset` in `config.yaml`:
 - Output: `train.parquet`, `validation.parquet`, `manifest.json/.md` (counts per
   dataset, split, class and pair type, effective rows per split and class, and
   what the reweighting did).
+- Memory: the skims are read one file at a time; selected rows wait in
+  temporary files (`<out>/.parts`, removed at the end), and only the ten or so
+  columns the weights need stay in memory for all rows. On 1.6 M synthetic
+  rows this peaks at 0.9 GB, against 10 GB when everything was loaded at once.
+  The build logs the peak memory of its Python process.
 
 ### Examination (`examine_datasets.py`)
 
@@ -334,6 +339,10 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
 - On coffea-casa (2026-12-02), `QCD_Pt-120To170 .../output_1002.root` failed
   every retry with `DecompressionError('lzma data error')`: a corrupt basket.
   Runs now skip and list such files.
+- On coffea-casa (2026-12-03), the `bkg10` dataset build killed the notebook
+  server every time ("Document session error", then a server restart). It held
+  all skims in memory and copied them 3–4 times, which likely went over the
+  pod's memory limit; the build now streams them (see above).
 
 Still open:
 - coffea-casa's adaptive scaling once retired the only worker in the middle of a

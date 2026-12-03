@@ -41,16 +41,26 @@ GROUPS = {"all": None} | {name: t for t, name in PAIR_NAMES.items()}
 
 
 def load(directory, columns=None):
-    import pandas as pd
+    """train.parquet then validation.parquet as one frame.
 
-    parts = []
-    for split in ("train", "validation"):
-        path = os.path.join(directory, "%s.parquet" % split)
-        if os.path.exists(path):
-            parts.append(pd.read_parquet(path, columns=columns))
-    if not parts:
+    Read as one Arrow table and converted in place (no second copy from
+    concatenating two frames): about one dataset's size in memory.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    paths = [p for p in (os.path.join(directory, "%s.parquet" % s) for s in ("train", "validation"))
+             if os.path.exists(p)]
+    if not paths:
         raise FileNotFoundError("no train.parquet / validation.parquet in %s" % directory)
-    return pd.concat(parts, ignore_index=True)
+    tables = [pq.read_table(p, columns=columns) for p in paths]
+    tables = [t for t in tables if t.num_rows] or tables[:1]   # an empty file can have other types (null)
+    try:
+        table = pa.concat_tables(tables, promote_options="default")
+    except TypeError:                                          # pyarrow < 14
+        table = pa.concat_tables(tables, promote=True)
+    del tables
+    return table.to_pandas(split_blocks=True, self_destruct=True)
 
 
 def default_features(df):
