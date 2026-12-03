@@ -18,6 +18,10 @@ Writes into ``<outdir>``:
 Features: every numeric column except bookkeeping, weights and truth
 (``EXCLUDE``), unless a list is given. The AUC is a quick ranking of single
 variables, not a tagger: 0.5 is no separation, it is reported as max(AUC, 1-AUC).
+
+Memory: ``run`` holds the bookkeeping columns (``META``) and reads the features
+one at a time (``Dataset``), never the whole dataset; at most the ``top_corr``
+features of one pair-type group are held together, for its correlation plots.
 """
 
 import fnmatch
@@ -38,40 +42,110 @@ CLASS_STYLE = {
     0: {"label": "background", "color": "#eb6834"},
 }
 GROUPS = {"all": None} | {name: t for t, name in PAIR_NAMES.items()}
+META = ("split", "target", "pair_type", "train_weight", "sample", "label")   # held in memory by run
+TEXT_META = ("split", "sample", "label")                                     # read as categoricals
 
 
-def load(directory, columns=None):
-    """train.parquet then validation.parquet as one frame.
+class Dataset:
+    """train.parquet then validation.parquet, read a few columns at a time.
 
-    Read as one Arrow table and converted in place (no second copy from
-    concatenating two frames): about one dataset's size in memory.
+    ``types``: {column: Arrow type}, in file order. ``frame(columns)``: those
+    columns as one pandas frame; ``values(column)``: one column as float64
+    (NaN for nulls). A file with no rows is left out (it can have other types,
+    e.g. null), unless every file is empty.
     """
+
+    def __init__(self, directory):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        paths = [p for p in (os.path.join(directory, "%s.parquet" % s) for s in ("train", "validation"))
+                 if os.path.exists(p)]
+        if not paths:
+            raise FileNotFoundError("no train.parquet / validation.parquet in %s" % directory)
+        files = [pq.ParquetFile(p) for p in paths]
+        keep = [i for i, f in enumerate(files) if f.metadata.num_rows] or [0]
+        self.paths = [paths[i] for i in keep]
+        self.files = [files[i] for i in keep]
+        self.num_rows = sum(f.metadata.num_rows for f in self.files)
+        self.types = {}
+        for f in self.files:
+            for field in f.schema_arrow:
+                if pa.types.is_null(self.types.get(field.name, pa.null())):
+                    self.types[field.name] = field.type
+
+    def _check(self, columns):
+        unknown = [c for c in columns if c not in self.types]
+        if unknown:
+            raise KeyError("no column(s) %s in %s" % (", ".join(unknown), os.path.dirname(self.paths[0])))
+
+    def frame(self, columns=None, categories=()):
+        """`columns` (default: all) as one frame, read as one Arrow table and converted in place.
+
+        `categories`: string columns to read as pandas categoricals (categories
+        sorted, so groupby orders them as it would the strings).
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        columns = list(self.types) if columns is None else list(columns)
+        self._check(columns)
+        tables = []
+        for path, f in zip(self.paths, self.files):
+            names = f.schema_arrow.names
+            text = [c for c in categories if c in columns and c in names
+                    and (pa.types.is_string(f.schema_arrow.field(c).type)
+                         or pa.types.is_large_string(f.schema_arrow.field(c).type))]
+            tables.append(pq.read_table(path, columns=[c for c in columns if c in names], read_dictionary=text))
+        try:
+            table = pa.concat_tables(tables, promote_options="default")
+        except TypeError:                                          # pyarrow < 14
+            table = pa.concat_tables(tables, promote=True)
+        del tables
+        df = table.to_pandas(split_blocks=True, self_destruct=True)
+        for c in categories:
+            if c in df.columns and hasattr(df[c], "cat"):
+                df[c] = df[c].cat.set_categories(sorted(df[c].cat.categories))
+        return df
+
+    def values(self, column):
+        """One column as a float64 array over all rows (NaN for nulls)."""
+        import pyarrow as pa
+
+        self._check([column])
+        parts = []
+        for f in self.files:
+            if column not in f.schema_arrow.names:
+                parts.append(np.full(f.metadata.num_rows, np.nan))
+                continue
+            data = f.read(columns=[column]).column(0).cast(pa.float64(), safe=False)
+            parts += [chunk.to_numpy(zero_copy_only=False) for chunk in data.chunks]
+        return np.concatenate(parts) if parts else np.zeros(0)
+
+
+def load(directory, columns=None, categories=()):
+    """train.parquet then validation.parquet as one frame (``Dataset.frame``).
+
+    All columns take about the dataset's size in memory (~4 GB for 1.6M
+    candidates); pass `columns` to read only some.
+    """
+    return Dataset(directory).frame(columns, categories)
+
+
+def _numeric(arrow_type):
     import pyarrow as pa
-    import pyarrow.parquet as pq
 
-    paths = [p for p in (os.path.join(directory, "%s.parquet" % s) for s in ("train", "validation"))
-             if os.path.exists(p)]
-    if not paths:
-        raise FileNotFoundError("no train.parquet / validation.parquet in %s" % directory)
-    tables = [pq.read_table(p, columns=columns) for p in paths]
-    tables = [t for t in tables if t.num_rows] or tables[:1]   # an empty file can have other types (null)
-    try:
-        table = pa.concat_tables(tables, promote_options="default")
-    except TypeError:                                          # pyarrow < 14
-        table = pa.concat_tables(tables, promote=True)
-    del tables
-    return table.to_pandas(split_blocks=True, self_destruct=True)
+    return pa.types.is_integer(arrow_type) or pa.types.is_floating(arrow_type) or pa.types.is_boolean(arrow_type)
 
 
-def default_features(df):
-    out = []
-    for col in df.columns:
-        if not np.issubdtype(df[col].dtype, np.number) and df[col].dtype != bool:
-            continue
-        if any(fnmatch.fnmatchcase(col, pat) for pat in EXCLUDE):
-            continue
-        out.append(col)
-    return out
+def default_features(columns):
+    """The numeric columns not in ``EXCLUDE``: of a frame, or of {column: Arrow type} (``Dataset.types``)."""
+    if hasattr(columns, "dtypes"):
+        numeric = [c for c in columns.columns
+                   if np.issubdtype(columns[c].dtype, np.number) or columns[c].dtype == bool]
+    else:
+        numeric = [c for c, t in columns.items() if _numeric(t)]
+    return [c for c in numeric if not any(fnmatch.fnmatchcase(c, pat) for pat in EXCLUDE)]
 
 
 # ------------------------------------------------------------- statistics --
@@ -106,18 +180,42 @@ def weighted_mean(x, w):
     return float(np.sum(x * w) / np.sum(w)) if len(x) and np.sum(w) > 0 else np.nan
 
 
-def feature_table(df, features, weight="train_weight"):
-    """One row per (group, feature) with NaN fractions, means, AUC and KS."""
-    rows = []
+def group_masks(df, groups=None):
+    """{group: rows of `df` in it (None: all rows)}, for the non-empty groups among `groups` (default all)."""
+    pair_type = df["pair_type"].to_numpy()
+    out = {}
     for group, ptype in GROUPS.items():
-        sub = df if ptype is None else df[df["pair_type"] == ptype]
-        if not len(sub):
+        if groups is not None and group not in groups:
             continue
-        tr = sub["split"].to_numpy() == "train"
-        target = sub["target"].to_numpy()
-        w = sub[weight].to_numpy(dtype=np.float64)
-        for feat in features:
-            x = sub[feat].to_numpy(dtype=np.float64)
+        mask = None if ptype is None else pair_type == ptype
+        if len(df) and (mask is None or mask.any()):
+            out[group] = mask
+    return out
+
+
+def feature_table(df, features, weight="train_weight", values=None, groups=None):
+    """One row per (group, feature) with NaN fractions, means, AUC and KS, group by group.
+
+    `df` needs split, target, pair_type and `weight`. `values(feature)` gives
+    the feature's values for the rows of `df` (default: ``df[feature]``); each
+    feature is read once, for all groups.
+    """
+    values = values or (lambda feat: df[feat].to_numpy(dtype=np.float64))
+    tr_all = (df["split"] == "train").to_numpy()
+    target_all = df["target"].to_numpy()
+    w_all = df[weight].to_numpy(dtype=np.float64)
+    prepared = []
+    for group, mask in group_masks(df, groups).items():
+        tr, target, w = (a if mask is None else a[mask] for a in (tr_all, target_all, w_all))
+        # AUC on the train split; on both splits if train lacks a class
+        on_train = (target[tr] == 1).any() and (target[tr] == 0).any()
+        use = tr if on_train else np.ones(len(tr), dtype=bool)
+        prepared.append((group, mask, tr, target, w, use, "train" if on_train else "all"))
+    rows = {}
+    for feat in features:
+        x_all = values(feat)
+        for group, mask, tr, target, w, use, auc_on in prepared:
+            x = x_all if mask is None else x_all[mask]
             fin = np.isfinite(x)
             row = {"group": group, "feature": feat}
             for cls, name in ((1, "sig"), (0, "bkg")):
@@ -127,14 +225,12 @@ def feature_table(df, features, weight="train_weight"):
                 row["mean_" + name] = weighted_mean(x[mm], w[mm])
                 row["ks_train_val_" + name] = weighted_ks(x[m & tr & fin], w[m & tr & fin],
                                                           x[m & ~tr & fin], w[m & ~tr & fin])
-            # AUC on the train split; on both splits if train lacks a class
-            use = tr if ((target[tr] == 1).any() and (target[tr] == 0).any()) else np.ones(len(tr), dtype=bool)
             s, b = (target == 1) & use & fin, (target == 0) & use & fin
             auc = weighted_auc(x[s], w[s], x[b], w[b])
             row["auc"] = max(auc, 1 - auc) if np.isfinite(auc) else np.nan
-            row["auc_on"] = "train" if use is tr else "all"
-            rows.append(row)
-    return rows
+            row["auc_on"] = auc_on
+            rows[group, feat] = row
+    return [rows[group, feat] for group, *_ in prepared for feat in features]
 
 
 # ------------------------------------------------------------------ plots --
@@ -155,26 +251,26 @@ def _binning(values, nbins=50):
     return np.linspace(lo, hi, nbins + 1), False
 
 
-def feature_plot(df, feature, path, weight="train_weight", title=None):
+def feature_plot(df, feature, path, weight="train_weight", title=None, values=None):
+    """Signal vs background of `feature`, train and validation; `values`: its values for the rows of `df`."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import mplhep as hep
 
-    x = df[feature].to_numpy(dtype=np.float64)
+    x = df[feature].to_numpy(dtype=np.float64) if values is None else np.asarray(values, dtype=np.float64)
     edges, log_x = _binning(x)
     if edges is None:
         return None
     w = df[weight].to_numpy(dtype=np.float64)
     target = df["target"].to_numpy()
-    split = df["split"].to_numpy()
     hep.style.use("CMS")
     fig, ax = plt.subplots(figsize=(10, 8))
     drawn = 0
     for cls in (1, 0):
         for sp, ls in (("train", "-"), ("validation", (0, (4, 2)))):
-            m = (target == cls) & (split == sp) & np.isfinite(x)
+            m = (target == cls) & (df["split"] == sp).to_numpy() & np.isfinite(x)
             if not m.any() or w[m].sum() <= 0:
                 continue
             vals, _ = np.histogram(np.clip(x[m], edges[0], edges[-1]), bins=edges, weights=w[m])
@@ -227,8 +323,12 @@ def weighted_correlation(x, w, min_rows=3):
     return corr
 
 
-def correlation_plot(df, features, path, weight="train_weight", title=None):
-    """Weighted Pearson correlation of `features` (pairwise-complete rows)."""
+def correlation_plot(df, features, path, weight="train_weight", title=None, matrix=None):
+    """Weighted Pearson correlation of `features` (pairwise-complete rows).
+
+    `matrix`: their values for the rows of `df`, one column per feature
+    (default: ``df[features]``).
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -236,7 +336,8 @@ def correlation_plot(df, features, path, weight="train_weight", title=None):
 
     if len(features) < 2 or len(df) < 3:
         return None
-    corr = weighted_correlation(df[features].to_numpy(dtype=np.float64), df[weight].to_numpy(dtype=np.float64))
+    x = df[features].to_numpy(dtype=np.float64) if matrix is None else matrix
+    corr = weighted_correlation(x, df[weight].to_numpy(dtype=np.float64))
     if not np.isfinite(corr).any():
         return None
     fig, ax = plt.subplots(figsize=(1 + 0.45 * len(features), 1 + 0.45 * len(features)))
@@ -279,10 +380,11 @@ def run(directory, outdir=None, features=None, groups=None, plots=True, top_corr
     from .plotting import markdown_table
 
     outdir = outdir or os.path.join(directory, "examine")
-    df = load(directory)
-    features = features or default_features(df)
+    data = Dataset(directory)
+    meta = data.frame(META, categories=TEXT_META)
+    features = features or default_features(data.types)
     groups = groups or list(GROUPS)
-    rows = [r for r in feature_table(df, features) if r["group"] in groups]
+    rows = feature_table(meta, features, values=data.values, groups=groups)
     os.makedirs(outdir, exist_ok=True)
     header = ["group", "feature", "auc", "auc_on", "nan_frac_sig", "nan_frac_bkg", "mean_sig", "mean_bkg",
               "ks_train_val_sig", "ks_train_val_bkg"]
@@ -293,30 +395,46 @@ def run(directory, outdir=None, features=None, groups=None, plots=True, top_corr
 
     written = []
     if plots:
-        for group in groups:
-            ptype = GROUPS[group]
-            sub = df if ptype is None else df[df["pair_type"] == ptype]
-            if not len(sub):
-                continue
+        masks = group_masks(meta, groups)
+        subs = {group: meta if mask is None else meta[mask] for group, mask in masks.items()}
+        to_plot, tops = {}, {}
+        for group in masks:
             ranked = sorted((r for r in rows if r["group"] == group and np.isfinite(r["auc"])),
                             key=lambda r: -r["auc"])
-            to_plot = features if (explicit or plot_top is None) else [r["feature"] for r in ranked[:plot_top]]
-            for feat in to_plot:
-                p = feature_plot(sub, feat, os.path.join(outdir, "plots", group, "%s.png" % feat),
-                                 title="%s candidates" % group)
+            for feat in features if (explicit or plot_top is None) else [r["feature"] for r in ranked[:plot_top]]:
+                to_plot.setdefault(feat, []).append(group)
+            tops[group] = [r["feature"] for r in ranked[:top_corr]]
+        for feat, plot_groups in to_plot.items():                  # each feature read once
+            x = data.values(feat)
+            for group in plot_groups:
+                mask = masks[group]
+                p = feature_plot(subs[group], feat, os.path.join(outdir, "plots", group, "%s.png" % feat),
+                                 title="%s candidates" % group, values=x if mask is None else x[mask])
                 if p:
                     written.append(p)
-            top = [r["feature"] for r in ranked[:top_corr]]
+        for group, mask in masks.items():
+            sub, top = subs[group], tops[group]
+            if len(top) < 2:
+                continue
+            train, target = (sub["split"] == "train").to_numpy(), sub["target"].to_numpy()
+            select = {cls: train & (target == cls) for cls in (1, 0)}
+            matrix = {cls: np.empty((int(sel.sum()), len(top))) for cls, sel in select.items()}
+            for j, feat in enumerate(top):
+                x = data.values(feat)
+                x = x if mask is None else x[mask]
+                for cls, sel in select.items():
+                    matrix[cls][:, j] = x[sel]
             for cls, name in ((1, "signal"), (0, "background")):
-                p = correlation_plot(sub[(sub["target"] == cls) & (sub["split"] == "train")], top,
+                p = correlation_plot(sub[select[cls]], top,
                                      os.path.join(outdir, "plots", group, "correlation_%s.png" % name),
-                                     title="%s, %s (train)" % (group, name))
+                                     title="%s, %s (train)" % (group, name), matrix=matrix[cls])
                 if p:
                     written.append(p)
+            del matrix
 
-    by_type, by_sample = composition(df)
+    by_type, by_sample = composition(meta)
     lines = ["# Dataset examination", "", "Input: `%s`. %d candidates, %d features examined." % (
-        directory, len(df), len(features)), "",
+        directory, len(meta), len(features)), "",
         "## Composition by split, class and pair type", "",
         markdown_table(list(by_type.columns), by_type.to_dict("records")), "",
         "## Composition by sample and truth label", "",

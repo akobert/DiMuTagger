@@ -273,6 +273,14 @@ background) and train-vs-validation KS distance per class. Plots: signal vs
 background, train vs validation, for the best features by AUC (or a given
 list), and weighted correlation matrices.
 
+Memory: the bookkeeping columns (split, class, pair type, weight, sample,
+label) stay in memory and the features are read one at a time
+(`examine.Dataset`); only the correlation plots hold up to `top_corr` (20)
+features of one pair-type group together. On 1.6 M synthetic rows this peaks at
+0.85 GB, against 5.3 GB when the whole dataset was loaded, with the same
+outputs. `examine.load(directory, columns=[...])` still gives a frame of the
+columns you name.
+
 ### Exploring the skims (`explore_skims.ipynb`)
 
 [`notebooks/explore_skims.ipynb`](notebooks/explore_skims.ipynb) reads a run's
@@ -361,6 +369,10 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   in earlier runs, but also the only `4Mu_500GeV_5p0GeV_40p0mm` file, which
   the day before gave 44k candidates, so that signal point dropped out. Runs now
   retry such files once and say why each one that still fails does.
+- In the same session the pod's memory (8 GiB limit) reached the limit for
+  about 40 s, just after the dataset build: the examination, which loaded the
+  whole dataset into a kernel already holding ~4 GB from the run. It now reads
+  one feature at a time (see Examination).
 
 Still open:
 - coffea-casa's adaptive scaling once retired the only worker in the middle of a

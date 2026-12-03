@@ -54,3 +54,49 @@ def test_examine_explicit_features(all_train_datasets, tmp_path):
                "--groups", "all")
     assert sorted(p.name for p in (out / "plots" / "all").glob("*.png") if not p.name.startswith("corr")) \
         == ["lxy_bs.png", "mass.png"]
+
+
+def test_dataset_reads_columns(tmp_path):
+    """Dataset: Arrow types from the files with rows, float64 columns with NaN, categoricals, all-empty files."""
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    train = pa.table({"split": ["train", "train", "train"], "target": [1, 0, 0], "pair_type": [0, 1, 0],
+                      "train_weight": [1.0, 0.5, 0.5], "sample": ["s", "b", "a"], "label": ["x", "y", "y"],
+                      "lxy_bs": pa.array([1, None, 3], pa.int64()), "flag": [True, False, True],
+                      "event": [1, 2, 3], "process": ["p", "p", "p"]})
+    pq.write_table(train, tmp_path / "train.parquet")
+    pd.DataFrame({"split": [], "lxy_bs": [], "sample": []}).to_parquet(tmp_path / "validation.parquet")
+    data = examine.Dataset(tmp_path)
+    assert data.num_rows == 3 and len(data.files) == 1             # the empty validation file is left out
+    assert examine.default_features(data.types) == ["lxy_bs", "flag"]
+    np.testing.assert_array_equal(data.values("lxy_bs"), [1.0, np.nan, 3.0])
+    np.testing.assert_array_equal(data.values("flag"), [1.0, 0.0, 1.0])
+    meta = data.frame(examine.META, categories=examine.TEXT_META)
+    assert list(meta.columns) == list(examine.META)
+    assert list(meta["sample"].cat.categories) == ["a", "b", "s"]   # sorted, as groupby orders strings
+    assert meta["split"].tolist() == ["train"] * 3
+    with pytest.raises(KeyError):
+        data.values("no_such_column")
+    pd.testing.assert_frame_equal(examine.load(tmp_path, columns=["target", "lxy_bs"]),
+                                  data.frame(["target", "lxy_bs"]))
+
+    pq.write_table(train.slice(0, 0), tmp_path / "train.parquet")
+    empty = examine.Dataset(tmp_path)
+    assert empty.num_rows == 0 and len(empty.values("lxy_bs")) == 0 and len(empty.frame(["target"])) == 0
+
+
+def test_column_at_a_time_matches_in_memory(all_train_datasets):
+    """The feature table from one column at a time equals the one from the whole frame."""
+    import pandas as pd
+
+    data = examine.Dataset(all_train_datasets)
+    df = data.frame()
+    features = examine.default_features(data.types)
+    assert features == examine.default_features(df)
+    meta = data.frame(examine.META, categories=examine.TEXT_META)
+    pd.testing.assert_frame_equal(pd.DataFrame(examine.feature_table(meta, features, values=data.values)),
+                                  pd.DataFrame(examine.feature_table(df, features)))
+    some = examine.feature_table(meta, features[:2], values=data.values, groups=["dsa_dsa", "all"])
+    assert [(r["group"], r["feature"]) for r in some] == [(g, f) for g in ("all", "dsa_dsa") for f in features[:2]]
