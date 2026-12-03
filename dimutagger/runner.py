@@ -283,9 +283,13 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
     some of its chunks is not listed.
 
     After the whole first pass, `check_skipped` opens each file without output
-    and reads every branch (``check_file``; on the Dask workers with a Dask
-    executor), giving ``skip_reasons``: {file: None if it reads now, else
-    {"error", "branch"}}. Then, with `skipbadfiles`, up to `retry_skipped`
+    and reads the branches the first pass read (``read_branches``; every
+    branch if coffea recorded none, as without `savemetrics`), with
+    ``check_file``, on the Dask workers with a Dask executor. This gives
+    ``skip_reasons``: {file: None if they read now, else {"error", "branch"}}.
+    Reading only those branches should keep the check about as quick as
+    processing the file, and a fault in a branch the processing never reads
+    does not keep a file from its retry. Then, with `skipbadfiles`, up to `retry_skipped`
     (default 1) more passes run over the files that read now (all files
     without output if they were not checked). A file that fails only for a
     while (an XRootD or cache hiccup) then still counts; ``recovered_files``
@@ -349,7 +353,7 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
     skipped, recovered, reasons = files_without_output(fileset, output), {}, None
     if skipped and check_skipped:
         reasons = check_files([f for files in skipped.values() for f in files], executor, log=log,
-                              progress=progress)
+                              progress=progress, branches=read_branches(metrics))
     for _ in range(retry_skipped if skipbadfiles else 0):
         retry = {name: [f for f in files if reasons is None or reasons.get(f) is None]
                  for name, files in skipped.items()}
@@ -404,16 +408,29 @@ def describe_error(error):
     return "%s: %s" % (type(error).__name__, lines[0] if lines else "")
 
 
-def check_file(path, treename=TREE):
-    """Why `path` gives no output: None if every branch of `treename` reads now.
+def read_branches(metrics):
+    """The TTree branches a pass read, sorted, from coffea's `metrics`; None if it recorded none.
 
-    Otherwise {"error": text, "branch": the branch being read, or None}. The
-    error is "no events" for an empty tree. Reads each branch whole, so the
-    first corrupt basket shows up with its branch name.
+    coffea's ``metrics["columns"]`` holds "<branch>-<buffer>" for each
+    buffer the processing read ("data", or "offsets" of a jagged branch).
+    """
+    columns = (metrics or {}).get("columns")
+    return sorted({column.rsplit("-", 1)[0] for column in columns}) if columns else None
+
+
+def check_file(path, treename=TREE, branches=None):
+    """Why `path` gives no output: None if the branches of `treename` read now.
+
+    `branches`: the names to read (those not in the tree are passed over);
+    None reads every branch. Otherwise {"error": text, "branch": the branch
+    being read, or None}. The error is "no events" for an empty tree. Reads
+    each branch whole, in the tree's order, so the first corrupt basket shows
+    up with its branch name.
     """
     import uproot
     from uproot.interpretation.identify import UnknownInterpretation
 
+    wanted = None if branches is None else set(branches)
     branch = None
     try:
         with uproot.open(path) as handle:
@@ -423,6 +440,8 @@ def check_file(path, treename=TREE):
             if tree.num_entries == 0:
                 return {"error": "no events", "branch": None}
             for item in tree.branches:
+                if wanted is not None and item.name not in wanted:
+                    continue
                 if isinstance(item.interpretation, UnknownInterpretation):
                     continue                                # uproot cannot read it; nor does the processor
                 branch = item.name
@@ -432,17 +451,18 @@ def check_file(path, treename=TREE):
     return None
 
 
-def check_files(files, executor=None, log=print, progress="auto"):
-    """{file: ``check_file(file)``}, on the Dask workers if `executor` has a client; None if that fails.
+def check_files(files, executor=None, log=print, progress="auto", branches=None):
+    """{file: ``check_file(file, branches=branches)``}, on the Dask workers if `executor` has a client.
 
-    `progress` as in ``run`` ("auto", "line" or "rich"), for the Dask workers;
-    None shows none.
+    None if that fails. `progress` as in ``run`` ("auto", "line" or "rich"),
+    for the Dask workers; None shows none.
     """
     client = getattr(executor, "client", None)
-    log("Checking why %d input file(s) gave no output" % len(files))
+    log("Checking why %d input file(s) gave no output, reading %s"
+        % (len(files), "every branch" if branches is None else "the %d branches processing read" % len(branches)))
     try:
         if client is not None:
-            futures = client.map(check_file, files, pure=False)
+            futures = client.map(check_file, files, branches=branches, pure=False)
             if progress is not None:
                 try:
                     _show_progress(futures, "Checking", "file", progress)
@@ -450,7 +470,7 @@ def check_files(files, executor=None, log=print, progress="auto"):
                     pass
             results = client.gather(futures)
         else:
-            results = [check_file(f) for f in files]
+            results = [check_file(f, branches=branches) for f in files]
     except Exception as error:
         log("WARNING: could not check them: %s" % describe_error(error))
         return None
@@ -470,7 +490,7 @@ def _show_progress(futures, stage, unit, progress):
         _dask.progress(futures, description="[green]%s" % stage, unit=unit)
 
 
-READS_NOW = "every branch reads now: a passing read error, or an error in the processing itself"
+READS_NOW = "reads now: a passing read error, or an error in the processing itself"
 
 
 def skipped_report(result):

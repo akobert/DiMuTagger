@@ -244,6 +244,7 @@ def test_skim_preselection(synthetic_fileset, iterative_run, tmp_path):
 def test_skip_bad_files(synthetic_fileset, iterative_run, tmp_path):
     """skipbadfiles=True: corrupt or unreadable files are skipped and listed, the rest is unchanged."""
     import cramjam
+    import uproot
     from coffea import processor
 
     from dimutagger import runner
@@ -269,7 +270,15 @@ def test_skip_bad_files(synthetic_fileset, iterative_run, tmp_path):
     result = runner.run(fileset, DiMuProcessor(cfg), runner.make_executor("iterative"), chunksize=2,
                         skipbadfiles=True, log=logged.append)
     assert result["skipped_files"] == {BKG: [missing]} and result["recovered_files"] == {}
-    assert logged == ["Checking why 1 input file(s) gave no output"]           # unreadable: not retried
+    used, every = runner.read_branches(result["metrics"]), set()                 # all datasets together
+    for entry in fileset.values():
+        for path in entry["files"]:
+            if path != missing:
+                with uproot.open(path) as handle:
+                    every |= set(handle["Events"].keys())
+    assert set(used) < every                                                    # not every branch
+    assert logged == ["Checking why 1 input file(s) gave no output, reading the %d branches processing read"
+                      % len(used)]                                             # unreadable: not retried
     why = result["skip_reasons"][missing]
     assert why["error"].startswith("FileNotFoundError") and why["branch"] is None
     assert runner.skipped_report(result) == ["WARNING: %s: 1 input file(s) gave no output:" % BKG,
@@ -311,7 +320,8 @@ def test_retry_recovers_passing_failure(synthetic_fileset, iterative_run, tmp_pa
     logged = []
     result = runner.run(fileset, proc, executor, chunksize=100_000, skipbadfiles=True, log=logged.append)
     assert os.path.exists(proc.marker)
-    assert logged == ["Checking why 1 input file(s) gave no output", "Retrying 1 input file(s) that read now"]
+    assert logged == ["Checking why 1 input file(s) gave no output, reading the %d branches processing read"
+                      % len(runner.read_branches(result["metrics"])), "Retrying 1 input file(s) that read now"]
     assert result["skipped_files"] == {} and result["skip_reasons"] == {}
     assert result["recovered_files"] == {BKG: list(fileset[BKG]["files"])}
     assert runner.skipped_report(result) == ["%s: 1 input file(s) gave output only on a retry" % BKG]
@@ -352,6 +362,19 @@ def test_check_file(synthetic_fileset, tmp_path):
     with open(corrupt, "wb") as handle:
         handle.write(bytes(data))
     assert runner.check_file(corrupt) == {"error": "DecompressionError: lzma data error", "branch": "y"}
+    assert runner.check_file(corrupt, branches=["x", "not_there"]) is None      # y is not read
+    assert runner.check_file(corrupt, branches=["y"]) == {"error": "DecompressionError: lzma data error",
+                                                          "branch": "y"}
+
+
+def test_read_branches():
+    """The branches behind coffea's recorded columns; None when it recorded none."""
+    from dimutagger import runner
+
+    columns = {"Muon_pt-data", "Muon_pt-offsets", "nMuon-data", "DSAMuon_dxy-data"}
+    assert runner.read_branches({"columns": columns, "entries": 3}) == ["DSAMuon_dxy", "Muon_pt", "nMuon"]
+    assert runner.read_branches({"entries": 3}) is None and runner.read_branches(None) is None
+    assert runner.read_branches({"columns": set()}) is None
 
 
 def test_check_files_on_dask_client(tmp_path):
@@ -363,9 +386,9 @@ def test_check_files_on_dask_client(tmp_path):
     calls = []
 
     class Client:
-        def map(self, func, items, pure=True):
-            calls.append((func, list(items), pure))
-            return [func(item) for item in items]
+        def map(self, func, items, pure=True, **kwargs):
+            calls.append((func, list(items), pure, kwargs))
+            return [func(item, **kwargs) for item in items]
 
         def gather(self, futures):
             return futures
@@ -377,8 +400,12 @@ def test_check_files_on_dask_client(tmp_path):
     missing = str(tmp_path / "missing.root")
     logged = []
     reasons = runner.check_files([missing], SimpleNamespace(client=Client()), log=logged.append)
-    assert calls == [(runner.check_file, [missing], False)]
+    assert calls == [(runner.check_file, [missing], False, {"branches": None})]
     assert list(reasons) == [missing] and reasons[missing]["error"].startswith("FileNotFoundError")
+    assert logged == ["Checking why 1 input file(s) gave no output, reading every branch"]
+    runner.check_files([missing], SimpleNamespace(client=Client()), log=logged.append, branches=["a", "b"])
+    assert calls[-1][3] == {"branches": ["a", "b"]}
+    assert logged[-1] == "Checking why 1 input file(s) gave no output, reading the 2 branches processing read"
     assert runner.check_files([missing], SimpleNamespace(client=Broken()), log=logged.append) is None
     assert logged[-1] == "WARNING: could not check them: OSError: scheduler gone"
 

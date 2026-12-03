@@ -135,8 +135,9 @@ skipped instead of stopping the run, and listed at the end and in `summary.json`
 corrupt basket fails later, in decompression, and is now covered too
 (`runner.bad_file_errors`). Skipped files count nowhere, `sumw` included.
 With Dask, coffea makes no retry of its own for such a file. So after the whole
-run each file without output is opened on a worker and every branch read
-(`runner.check_file`), and the files that read now get one more pass
+run each file without output is opened on a worker and the branches processing
+read are read whole (`runner.check_file`; coffea records them in the metrics),
+and the files that read now get one more pass
 (`runner.run(retry_skipped=1)`); those that work then are listed as
 `recovered_files`. The list at the end groups the files still without output by
 the error found (with the branch for a corrupt basket), or says that the file
@@ -382,6 +383,18 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   about 40 s, just after the dataset build: the examination, which loaded the
   whole dataset into a kernel already holding ~4 GB from the run. It now reads
   one feature at a time (see Examination).
+- The next `bkg_lowpt` run (2026-12-03) went through, but checking the 74
+  files took 1 h 01 min, against 3.5 min to process all 1126: the check read
+  every branch of each file through xcache, most of them branches processing
+  never reads (so probably not cached). It now reads only the branches
+  processing read; its log line says how many. One `QCD_Pt30To50` file
+  worked on the retry. 65 of the 68 `QCD_Pt120To170` files and the 4
+  `QCD_Pt800To1000` files failed in `GenPart_eta` with `lzma data error`
+  (processing reads it for the truth labels); 3 more timed out during the check
+  (`Operation expired`), so they were not retried. The only
+  `4Mu_500GeV_1p2GeV_0p19mm` file, which gave 88–92k candidates in earlier
+  runs, failed too: the check found `lzma data error` in `SubGenJetAK8_eta`, a
+  branch processing never reads, so why processing failed on it is not known.
 
 Still open:
 - coffea-casa's adaptive scaling once retired the only worker in the middle of a

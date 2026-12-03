@@ -194,7 +194,8 @@ def test_dask_files_that_never_open(synthetic_fileset, iterative_run, tmp_path):
                 assert result["skip_reasons"] is None
     again = "Preprocessing every file again, with no cached metadata: none of a group of the files coffea " \
             "had to open opened"
-    checking = "Checking why 2 input file(s) gave no output"
+    checking = "Checking why 2 input file(s) gave no output, reading the %d branches processing read" \
+               % len(runner.read_branches(result["metrics"]))
     assert logs[0] in ([checking], [again, checking])     # [again, ...] if an earlier test cached the good files
     assert logs[1] == [again, checking]                    # now they are cached: only the missing ones to open
     assert logs[2][:3] == [again, "Retrying 2 input file(s) that gave no output", again]
