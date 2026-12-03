@@ -265,9 +265,15 @@ def test_skip_bad_files(synthetic_fileset, iterative_run, tmp_path):
     missing = str(tmp_path / "missing.root")
     fileset[BKG]["files"][missing] = "Events"
     cfg = load_config()
+    logged = []
     result = runner.run(fileset, DiMuProcessor(cfg), runner.make_executor("iterative"), chunksize=2,
-                        skipbadfiles=True)
-    assert result["skipped_files"] == {BKG: [missing]}
+                        skipbadfiles=True, log=logged.append)
+    assert result["skipped_files"] == {BKG: [missing]} and result["recovered_files"] == {}
+    assert logged == ["Retrying 1 input file(s) that gave no output", "Checking why 1 input file(s) gave no output"]
+    why = result["skip_reasons"][missing]
+    assert why["error"].startswith("FileNotFoundError") and why["branch"] is None
+    assert runner.skipped_report(result) == ["WARNING: %s: 1 input file(s) gave no output:" % BKG,
+                                             "  1: " + why["error"], "    " + missing]
     ref = iterative_run["record"]["output"]
     def counts(output):                                     # skim_rows: this run writes no skims
         return {n: {k: v for k, v in o["cutflow"].items() if k != "skim_rows"} for n, o in output.items()}
@@ -275,7 +281,129 @@ def test_skip_bad_files(synthetic_fileset, iterative_run, tmp_path):
     assert counts(result["output"]) == counts(ref)
     summary = runner.summary(runner.result_record(result, fileset, cfg, tag="skip"))
     assert summary["skipped_files"] == {BKG: [missing]} and summary["datasets"][BKG]["files_processed"] == 1
+    assert summary["skip_reasons"] == {missing: why} and summary["recovered_files"] == {}
     assert runner.files_without_output(fileset, ref) == {BKG: [missing]}
     limited = runner.run(runner.load_fileset(synthetic_fileset), DiMuProcessor(cfg), runner.make_executor("iterative"),
                          chunksize=2, maxchunks=1)
     assert limited["skipped_files"] is None                 # with maxchunks files are left out on purpose
+
+
+def test_retry_recovers_passing_failure(synthetic_fileset, iterative_run, tmp_path):
+    """A file that fails the first pass but reads on the retry counts in full and is listed as recovered."""
+    import cramjam
+
+    from dimutagger import runner
+    from dimutagger.config import load_config
+    from dimutagger.processor import DiMuProcessor
+
+    class FailsOnce(DiMuProcessor):
+        def process(self, events):
+            if events.metadata["dataset"] == BKG and not os.path.exists(self.marker):
+                open(self.marker, "w").close()
+                raise cramjam.DecompressionError("lzma data error")
+            return super().process(events)
+
+    proc = FailsOnce(load_config())
+    proc.marker = str(tmp_path / "failed_once")
+    executor = runner.make_executor("iterative")
+    executor.retries = 0                                    # as with Dask, where coffea itself never retries
+    fileset = runner.load_fileset(synthetic_fileset)
+    logged = []
+    result = runner.run(fileset, proc, executor, chunksize=100_000, skipbadfiles=True, log=logged.append)
+    assert os.path.exists(proc.marker) and logged == ["Retrying 1 input file(s) that gave no output"]
+    assert result["skipped_files"] == {} and result["skip_reasons"] is None
+    assert result["recovered_files"] == {BKG: list(fileset[BKG]["files"])}
+    assert runner.skipped_report(result) == ["%s: 1 input file(s) gave output only on a retry" % BKG]
+
+    def counts(output):
+        return {n: {k: v for k, v in o["cutflow"].items() if k != "skim_rows"} for n, o in output.items()}
+
+    ref = iterative_run["record"]["output"]
+    assert counts(result["output"]) == counts(ref)
+    assert {n: o["sumw"] for n, o in result["output"].items()} == pytest.approx({n: o["sumw"] for n, o in ref.items()})
+    assert result["metrics"]["entries"] == sum(o["nevents"] for o in ref.values())
+
+
+def test_check_file(synthetic_fileset, tmp_path):
+    """check_file names the problem, and the branch for a corrupt basket."""
+    import uproot
+
+    from dimutagger import runner
+
+    good = next(iter(runner.load_fileset(synthetic_fileset)[BKG]["files"]))
+    assert runner.check_file(good) is None
+    assert runner.check_file(str(tmp_path / "missing.root"))["error"].startswith("FileNotFoundError")
+    empty, other, corrupt = (str(tmp_path / name) for name in ("empty.root", "other.root", "corrupt.root"))
+    with uproot.recreate(empty) as handle:
+        handle.mktree("Events", {"x": "f8"})
+    with uproot.recreate(other) as handle:
+        handle.mktree("Other", {"x": "f8"}).extend({"x": np.ones(3)})
+    assert runner.check_file(empty) == {"error": "no events", "branch": None}
+    assert runner.check_file(other) == {"error": "no Events tree", "branch": None}
+
+    with uproot.recreate(corrupt, compression=uproot.LZMA(5)) as handle:
+        handle.mktree("Events", {"x": "f8", "y": "f8"}).extend(
+            {"x": np.ones(100_000), "y": np.repeat(np.arange(1000.0), 100)})
+    with uproot.open(corrupt) as handle:
+        seek, size = (int(handle["Events"]["y"].member(m)[0]) for m in ("fBasketSeek", "fBasketBytes"))
+    data = bytearray(open(corrupt, "rb").read())
+    data[seek + size // 2:seek + size // 2 + 16] = b"\xff" * 16      # the middle of y's compressed basket
+    with open(corrupt, "wb") as handle:
+        handle.write(bytes(data))
+    assert runner.check_file(corrupt) == {"error": "DecompressionError: lzma data error", "branch": "y"}
+
+
+def test_check_files_on_dask_client(tmp_path):
+    """With a Dask client the checks run on the workers; if that fails, no reasons and a warning."""
+    from types import SimpleNamespace
+
+    from dimutagger import runner
+
+    calls = []
+
+    class Client:
+        def map(self, func, items, pure=True):
+            calls.append((func, list(items), pure))
+            return [func(item) for item in items]
+
+        def gather(self, futures):
+            return futures
+
+    class Broken(Client):
+        def map(self, *args, **kwargs):
+            raise OSError("scheduler gone")
+
+    missing = str(tmp_path / "missing.root")
+    logged = []
+    reasons = runner.check_files([missing], SimpleNamespace(client=Client()), log=logged.append)
+    assert calls == [(runner.check_file, [missing], False)]
+    assert list(reasons) == [missing] and reasons[missing]["error"].startswith("FileNotFoundError")
+    assert runner.check_files([missing], SimpleNamespace(client=Broken()), log=logged.append) is None
+    assert logged[-1] == "WARNING: could not check them: OSError: scheduler gone"
+
+
+def test_skipped_report():
+    """Files grouped by reason (largest group first), with the branch; plain list without reasons."""
+    from dimutagger import runner
+
+    lzma = {"error": "DecompressionError: lzma data error", "branch": "Muon_pt"}
+    result = {"skipped_files": {"B": ["b1", "b2", "b3"], "A": ["a1"]},
+              "recovered_files": {"S": ["s1", "s2"]},
+              "skip_reasons": {"b1": lzma, "b2": None, "b3": dict(lzma, branch="Jet_pt"),
+                               "a1": {"error": "no events", "branch": None}}}
+    assert runner.skipped_report(result) == [
+        "S: 2 input file(s) gave output only on a retry",
+        "WARNING: A: 1 input file(s) gave no output:",
+        "  1: no events",
+        "    a1",
+        "WARNING: B: 3 input file(s) gave no output:",
+        "  2: DecompressionError: lzma data error",
+        "    b1  (branch Muon_pt)",
+        "    b3  (branch Jet_pt)",
+        "  1: " + runner.READS_NOW,
+        "    b2"]
+    result["skip_reasons"] = None
+    assert runner.skipped_report(result)[1:] == [
+        "WARNING: A: 1 input file(s) gave no output (unreadable, corrupt or empty):", "    a1",
+        "WARNING: B: 3 input file(s) gave no output (unreadable, corrupt or empty):", "    b1", "    b2", "    b3"]
+    assert runner.skipped_report({"skipped_files": None}) == []

@@ -87,10 +87,8 @@ def main(argv=None):
         if out[name]["missing"]:
             print("    missing in input: %d branches/collections (see cutflow.md from plot.py)" %
                   len(out[name]["missing"]))
-    for name, files in sorted((result.get("skipped_files") or {}).items()):
-        print("WARNING: %s: %d input file(s) gave no output (unreadable, corrupt or empty):" % (name, len(files)))
-        for f in files:
-            print("    " + f)
+    for line in runner.skipped_report(result):
+        print(line)
     rel = os.path.relpath(output)
     print("\nsaved %s and summary.json (%.1f s)" % (output if rel.startswith("..") else rel, record["wall_time"]))
     return 0

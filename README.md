@@ -134,6 +134,13 @@ skipped instead of stopping the run, and listed at the end and in `summary.json`
 (`skipped_files`). coffea's own option skips only files that fail to open; a
 corrupt basket fails later, in decompression, and is now covered too
 (`runner.bad_file_errors`). Skipped files count nowhere, `sumw` included.
+With Dask, coffea makes no retry of its own for such a file, so after the whole
+run the files without output get one more pass (`runner.run(retry_skipped=1)`);
+those that work then are listed as `recovered_files`. Each file still without
+output is then opened on a worker and every branch read (`runner.check_file`),
+and the list at the end groups the files by the error found (with the branch
+for a corrupt basket), or says that the file reads now. These reasons are in
+`summary.json` too (`skip_reasons`).
 Without a skim destination the run still gives the histograms, cutflow and
 plots, but no training datasets. Outside coffea-casa,
 `make_fileset.py --redirector root://cmseos.fnal.gov/` replaces the
@@ -217,7 +224,8 @@ Each leg's gen muon is walked up the mother chain. A candidate gets the first la
   in the files, the normalisation as in SIDM), `sumw_runs` (Runs tree, a
   cross-check only: SIDM's census found it undercounts in some signal files),
   files processed, skim file list, and the input files that gave no output
-  (`skipped_files`, runs without `--maxchunks`).
+  (`skipped_files`, runs without `--maxchunks`), with why (`skip_reasons`), and
+  those that gave output only on the retry (`recovered_files`).
 - Skims (`<skim dest>/<dataset>/<file>_<start>-<stop>.parquet`): one parquet
   file per chunk, one row per candidate, ~300 columns: the
   vertex-table columns, derived quantities (`lxy_bs`, `lxy_bs_sig`, `mass`,
@@ -348,6 +356,11 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   notebook's one-line Dask progress was invisible. It is now an ipywidgets
   widget, and each stage's last line is printed, e.g.
   `Processing done: 2412/2412 chunk in 1:23:45`: that is how long it took.
+- In the `bkg_lowpt` run (2026-12-03, 1126 files), 74 input files gave no
+  output: 68 of 100 for `QCD_Pt120To170` and 4 of 10 for `QCD_Pt800To1000`, as
+  in earlier runs, but also the only `4Mu_500GeV_5p0GeV_40p0mm` file, which
+  the day before gave 44k candidates, so that signal point dropped out. Runs now
+  retry such files once and say why each one that still fails does.
 
 Still open:
 - coffea-casa's adaptive scaling once retired the only worker in the middle of a

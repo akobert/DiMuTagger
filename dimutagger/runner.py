@@ -261,15 +261,31 @@ def bad_file_errors():
 
 
 def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None,
-        skipbadfiles=False, savemetrics=True, progress="auto"):
-    """Run the processor; return {"output", "metrics", "skipped_files"}.
+        skipbadfiles=False, savemetrics=True, progress="auto", retry_skipped=1, check_skipped=True,
+        log=print):
+    """Run the processor; return {"output", "metrics", "skipped_files", "recovered_files", "skip_reasons"}.
 
     `skipbadfiles`: True skips input files that cannot be opened or are
     corrupt (``bad_file_errors``) once coffea's retries are used up, instead of
     stopping the run; or a tuple of exception types. Their events count
     nowhere, so ``sumw`` stays consistent. ``skipped_files``: per dataset, the
     files that gave no output (unreadable, corrupt or empty); computed only
-    without `maxchunks`, which leaves files out on purpose.
+    without `maxchunks`, which leaves files out on purpose. A file counts as
+    having output if any of its chunks gave some, so a file that fails in only
+    some of its chunks is not listed.
+
+    `retry_skipped`: with `skipbadfiles`, how many more passes run over the
+    files that gave no output (default 1), after the whole first pass. A file
+    that fails only for a while (an XRootD or cache hiccup) then still counts;
+    ``recovered_files`` lists, per dataset, the files that worked on a retry.
+    This matters most with the Dask executor: there coffea leaves retries to
+    Dask, which never sees a skipped file fail, so a file is skipped at its
+    first error.
+    `check_skipped`: open each file still without output and read every branch
+    (``check_file``; on the Dask workers with a Dask executor), giving
+    ``skip_reasons``: {file: None if it reads now, else {"error", "branch"}}.
+    ``skipped_report`` turns all of this into lines to print. `log` gets one
+    line before each of these steps.
 
     `progress`, for the Dask executor: "line" shows only the current stage on
     one line, replaced in place (``progress.one_line``); "rich" keeps coffea's
@@ -285,23 +301,147 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
 
     if progress not in ("auto", "line", "rich"):
         raise ValueError("progress must be 'auto', 'line' or 'rich', not %r" % (progress,))
-    runner = processor.Runner(
-        executor=executor,
-        schema=DiMuSchema,
-        chunksize=chunksize,
-        maxchunks=maxchunks,
-        skipbadfiles=bad_file_errors() if skipbadfiles is True else skipbadfiles,
-        savemetrics=savemetrics,
-    )
     line = progress == "line" or (progress == "auto" and in_kernel())
-    with one_line() if line else contextlib.nullcontext():
-        result = runner(fileset, processor_instance=processor_instance)
-    if savemetrics:
-        output, metrics = result
-    else:
-        output, metrics = result, None
-    return {"output": output, "metrics": metrics,
-            "skipped_files": None if maxchunks is not None else files_without_output(fileset, output)}
+
+    def one_pass(files, retry=False):
+        runner = processor.Runner(
+            executor=executor,
+            schema=DiMuSchema,
+            chunksize=chunksize,
+            maxchunks=maxchunks,
+            skipbadfiles=bad_file_errors() if skipbadfiles is True else skipbadfiles,
+            savemetrics=savemetrics,
+        )
+        with one_line() if line else contextlib.nullcontext():
+            try:
+                result = runner(files, processor_instance=processor_instance)
+            except ValueError as error:                     # a retry where every file fails to open again
+                if retry and "No chunks survived preprocessing" in str(error):
+                    return {}, None
+                raise
+        return result if savemetrics else (result, None)
+
+    output, metrics = one_pass(fileset)
+    out = {"output": output, "metrics": metrics, "skipped_files": None, "recovered_files": None,
+           "skip_reasons": None}
+    if maxchunks is not None:
+        return out
+    skipped, recovered = files_without_output(fileset, output), {}
+    for _ in range(retry_skipped if skipbadfiles else 0):
+        if not skipped:
+            break
+        log("Retrying %d input file(s) that gave no output" % sum(map(len, skipped.values())))
+        subset = only_files(fileset, skipped)
+        again, more = one_pass(subset, retry=True)
+        output = processor.accumulate([output, again])
+        if savemetrics:
+            metrics = processor.accumulate([metrics, more])
+        still = files_without_output(subset, again)
+        for name, files in skipped.items():
+            worked = sorted(set(files) - set(still.get(name, ())))
+            if worked:
+                recovered[name] = sorted(recovered.get(name, []) + worked)
+        skipped = still
+    out.update(output=output, metrics=metrics, skipped_files=skipped, recovered_files=recovered)
+    if skipped and check_skipped:
+        out["skip_reasons"] = check_files([f for files in skipped.values() for f in files], executor, log=log)
+    return out
+
+
+def only_files(fileset, keep):
+    """The fileset cut down to `keep` ({dataset: [files]}), metadata unchanged."""
+    out = {}
+    for name, files in keep.items():
+        entry, files = fileset[name], set(files)
+        if not isinstance(entry, dict):
+            out[name] = [f for f in entry if f in files]
+            continue
+        entry = dict(entry)
+        if isinstance(entry["files"], dict):
+            entry["files"] = {f: tree for f, tree in entry["files"].items() if f in files}
+        else:
+            entry["files"] = [f for f in entry["files"] if f in files]
+        out[name] = entry
+    return out
+
+
+def describe_error(error):
+    """'<type>: <first line of the message>' (uproot appends the file and object on later lines)."""
+    lines = str(error).strip().splitlines()
+    return "%s: %s" % (type(error).__name__, lines[0] if lines else "")
+
+
+def check_file(path, treename=TREE):
+    """Why `path` gives no output: None if every branch of `treename` reads now.
+
+    Otherwise {"error": text, "branch": the branch being read, or None}. The
+    error is "no events" for an empty tree. Reads each branch whole, so the
+    first corrupt basket shows up with its branch name.
+    """
+    import uproot
+    from uproot.interpretation.identify import UnknownInterpretation
+
+    branch = None
+    try:
+        with uproot.open(path) as handle:
+            if treename not in handle:
+                return {"error": "no %s tree" % treename, "branch": None}
+            tree = handle[treename]
+            if tree.num_entries == 0:
+                return {"error": "no events", "branch": None}
+            for item in tree.branches:
+                if isinstance(item.interpretation, UnknownInterpretation):
+                    continue                                # uproot cannot read it; nor does the processor
+                branch = item.name
+                item.array(library="ak")
+    except Exception as error:
+        return {"error": describe_error(error), "branch": branch}
+    return None
+
+
+def check_files(files, executor=None, log=print):
+    """{file: ``check_file(file)``}, on the Dask workers if `executor` has a client; None if that fails."""
+    client = getattr(executor, "client", None)
+    log("Checking why %d input file(s) gave no output" % len(files))
+    try:
+        if client is not None:
+            results = client.gather(client.map(check_file, files, pure=False))
+        else:
+            results = [check_file(f) for f in files]
+    except Exception as error:
+        log("WARNING: could not check them: %s" % describe_error(error))
+        return None
+    return dict(zip(files, results))
+
+
+READS_NOW = "every branch reads now: a passing read error, or an error in the processing itself"
+
+
+def skipped_report(result):
+    """Lines to print about the input files without output, grouped by reason, and those a retry saved.
+
+    `result`: from ``run`` or ``result_record``.
+    """
+    lines = []
+    for name, files in sorted((result.get("recovered_files") or {}).items()):
+        lines.append("%s: %d input file(s) gave output only on a retry" % (name, len(files)))
+    reasons = result.get("skip_reasons")
+    for name, files in sorted((result.get("skipped_files") or {}).items()):
+        if reasons is None:
+            lines.append("WARNING: %s: %d input file(s) gave no output (unreadable, corrupt or empty):"
+                         % (name, len(files)))
+            lines += ["    " + f for f in files]
+            continue
+        lines.append("WARNING: %s: %d input file(s) gave no output:" % (name, len(files)))
+        groups = {}
+        for f in files:
+            why = reasons.get(f)
+            groups.setdefault(why["error"] if why else READS_NOW, []).append((f, why))
+        for error, items in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            lines.append("  %d: %s" % (len(items), error))
+            for f, why in items:
+                lines.append("    %s%s" % (f, "  (branch %s)" % why["branch"] if why and why["branch"] else ""))
+    return lines
 
 
 def files_without_output(fileset, output):
@@ -325,6 +465,8 @@ def result_record(run_result, fileset, config, **extra):
         "metrics": run_result.get("metrics"),
         "metadata": {name: dict(entry.get("metadata", {})) for name, entry in fileset.items()},
         "skipped_files": run_result.get("skipped_files"),
+        "recovered_files": run_result.get("recovered_files"),
+        "skip_reasons": run_result.get("skip_reasons"),
         "config": config,
         "versions": {"coffea": getattr(coffea, "__version__", "unknown"), "sidm_commit": sidm_commit()},
     }
@@ -348,7 +490,8 @@ def summary(record):
         }
     return {"datasets": out, "config": record.get("config"), "skim_dest": record.get("skim_dest"),
             "tag": record.get("tag"), "versions": record.get("versions"),
-            "skipped_files": record.get("skipped_files")}
+            "skipped_files": record.get("skipped_files"), "recovered_files": record.get("recovered_files"),
+            "skip_reasons": record.get("skip_reasons")}
 
 
 def sidm_commit():
