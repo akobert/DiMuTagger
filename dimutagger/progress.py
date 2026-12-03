@@ -3,16 +3,27 @@
 coffea draws Dask progress with rich. In a Jupyter notebook that leaves frames
 of earlier stages above the live bar, and the output jumps on every refresh.
 ``one_line`` swaps in a bar that shows only the current stage (preprocessing,
-then processing) on one line, replaced in place: an IPython display in a
-notebook, a carriage-return line elsewhere. It covers coffea's Dask executor
-only; the iterative and futures executors keep coffea's bars.
+then processing) on one line, replaced in place. When a stage ends its last
+line is printed ("Processing done: 2412/2412 chunk in 1:23:45"), so the
+notebook keeps how long each stage took.
+
+In a notebook the live line is an ipywidgets HTML widget. Updating a displayed
+output in place (``display(..., display_id=True)``) shows nothing on
+coffea-casa (JupyterLab 4.5 with jupyter-collaboration 4.3), while widgets do.
+Without ipywidgets, a notebook gets a printed line at the start of a stage and
+every PRINT_EVERY seconds. In a terminal it is one stdout line rewritten with
+``\\r``. It covers coffea's Dask executor only; the iterative and futures
+executors keep coffea's bars.
 """
 
 import contextlib
+import html
 import re
 import sys
+import time
 
 BAR_WIDTH = 30
+PRINT_EVERY = 300.0    # seconds between printed lines in a notebook without ipywidgets
 
 
 def in_kernel():
@@ -40,37 +51,69 @@ def text(stage, done, total, unit, elapsed, status=None):
 
 
 class Line:
-    """One line of text replaced in place: an IPython display in a notebook, else stdout with \\r."""
+    """One progress line per stage: ``show`` replaces it, ``finish`` keeps its last version.
+
+    `notebook`: None = inside a Jupyter kernel or not. The live line is an
+    ipywidgets widget in a notebook ("widget"), printed lines in a notebook
+    without ipywidgets ("print"), or stdout rewritten with \\r ("text").
+    """
 
     def __init__(self, notebook=None):
-        self.notebook = in_kernel() if notebook is None else notebook
-        self._handle = None
+        notebook = in_kernel() if notebook is None else notebook
+        self.mode = ("widget" if _has_widgets() else "print") if notebook else "text"
+        self._widget = None
         self._last = ""
+        self._printed_at = None
 
     def start(self):
-        """Create the notebook display; called from the thread running the cell."""
-        if self.notebook and self._handle is None:
-            from IPython.display import Pretty, display
+        """Begin a stage; displays the widget, so call it from the thread running the cell."""
+        if self.mode == "widget" and self._widget is None:
+            import ipywidgets
+            from IPython.display import display
 
-            self._handle = display(Pretty(""), display_id=True)
+            self._widget = ipywidgets.HTML(value="")
+            display(self._widget)
 
     def show(self, line):
         if line == self._last:
             return
-        if self.notebook:
-            from IPython.display import Pretty
-
+        if self.mode == "widget":
             self.start()
-            self._handle.update(Pretty(line))
+            self._widget.value = '<pre style="margin: 0">%s</pre>' % html.escape(line)
+        elif self.mode == "print":
+            now = time.monotonic()
+            if self._printed_at is None or now - self._printed_at >= PRINT_EVERY:
+                print(line, flush=True)
+                self._printed_at = now
         else:
             sys.stdout.write("\r" + line.ljust(len(self._last)))
             sys.stdout.flush()
         self._last = line
 
-    def end(self):
-        if not self.notebook and self._last:
-            sys.stdout.write("\n")
+    def finish(self, line):
+        """End the stage: `line` stays (printed; in a notebook the widget is removed)."""
+        if self.mode == "text":
+            sys.stdout.write("\r" + line.ljust(len(self._last)) + "\n")
             sys.stdout.flush()
+        else:
+            if self._widget is not None:
+                self._widget.close()
+                self._widget = None
+            print(line, flush=True)
+        self._last, self._printed_at = "", None
+
+    def end(self):
+        """Leaving the run: a stage that did not finish (e.g. interrupted) keeps its last line."""
+        if self._last:
+            self.finish(self._last)
+
+
+def _has_widgets():
+    try:
+        import ipywidgets  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 def _bar_class():
@@ -88,7 +131,7 @@ def _bar_class():
             self.line.show(text(self.stage, all - remaining, all, self.unit, self.elapsed))
 
         def _draw_stop(self, remaining, all, status, **kwargs):
-            self.line.show(text(self.stage, all - remaining, all, self.unit, self.elapsed, status))
+            self.line.finish(text(self.stage, all - remaining, all, self.unit, self.elapsed, status))
 
     return OneLineBar
 

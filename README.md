@@ -343,6 +343,11 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   server every time ("Document session error", then a server restart). It held
   all skims in memory and copied them 3–4 times, which likely went over the
   pod's memory limit; the build now streams them (see above).
+- On coffea-casa (JupyterLab 4.5, jupyter-collaboration 4.3, ipykernel 7.2),
+  outputs updated in place (`display(..., display_id=True)`) never show, so the
+  notebook's one-line Dask progress was invisible. It is now an ipywidgets
+  widget, and each stage's last line is printed, e.g.
+  `Processing done: 2412/2412 chunk in 1:23:45`: that is how long it took.
 
 Still open:
 - coffea-casa's adaptive scaling once retired the only worker in the middle of a

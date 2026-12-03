@@ -1,9 +1,7 @@
-"""progress: the one-line Dask progress (text, terminal and notebook output, patching coffea).
+"""progress: the one-line Dask progress (text, terminal, widget and printed output, patching coffea).
 
 The Dask run itself, with the line on stdout, is in test_executors.test_dask_local_cluster.
 """
-
-import types
 
 import pytest
 
@@ -22,36 +20,49 @@ def test_text():
 
 def test_line_terminal(capsys):
     line = progress.Line(notebook=False)
+    assert line.mode == "text"
     line.show("Processing  1/4 chunk")
     line.show("Processing  1/4 chunk")            # unchanged: not written again
-    line.show("Processing done")
-    line.end()
-    assert capsys.readouterr().out == "\rProcessing  1/4 chunk\rProcessing done      \n"
+    line.finish("Processing done")
+    line.show("Next  0/1")
+    line.end()                                      # a stage that did not finish keeps its last line
+    assert capsys.readouterr().out == "\rProcessing  1/4 chunk\rProcessing done      \n\rNext  0/1\rNext  0/1\n"
 
 
-def test_line_notebook(monkeypatch):
-    """In a notebook: one display, created once, then replaced (no new outputs)."""
+def test_line_notebook(monkeypatch, capsys):
+    """In a notebook: a widget per stage, its value replaced; when the stage ends it goes and its line is printed."""
+    pytest.importorskip("ipywidgets")
     import IPython.display
 
     shown = []
-
-    class Handle:
-        def update(self, obj):
-            shown[0] = obj.data
-
-    def display(obj, display_id=False):
-        assert display_id is True
-        shown.append(obj.data)
-        return Handle()
-
-    monkeypatch.setattr(IPython.display, "display", display)
-    monkeypatch.setattr(IPython.display, "Pretty", lambda data: types.SimpleNamespace(data=data))
+    monkeypatch.setattr(IPython.display, "display", shown.append)
     line = progress.Line(notebook=True)
+    assert line.mode == "widget"
     line.start()
     line.show("Preprocessing  1/2 file")
+    line.show("Preprocessing  2/2 <file>")
+    assert len(shown) == 1 and shown[0].value == '<pre style="margin: 0">Preprocessing  2/2 &lt;file&gt;</pre>'
+    line.finish("Preprocessing done")
+    assert shown[0].comm is None                    # closed
+    line.start()
     line.show("Processing  3/4 chunk")
     line.end()
-    assert shown == ["Processing  3/4 chunk"]
+    assert len(shown) == 2 and shown[1].comm is None
+    assert capsys.readouterr().out == "Preprocessing done\nProcessing  3/4 chunk\n"
+
+
+def test_line_notebook_without_widgets(monkeypatch, capsys):
+    """No ipywidgets: printed lines at the start of a stage, every PRINT_EVERY seconds, and at its end."""
+    clock = iter([0.0, 10.0, progress.PRINT_EVERY + 1])
+    monkeypatch.setattr(progress, "_has_widgets", lambda: False)
+    monkeypatch.setattr(progress.time, "monotonic", lambda: next(clock))
+    line = progress.Line(notebook=True)
+    assert line.mode == "print"
+    line.start()
+    for text in ("Processing  1/9", "Processing  2/9", "Processing  3/9"):
+        line.show(text)
+    line.finish("Processing done")
+    assert capsys.readouterr().out == "Processing  1/9\nProcessing  3/9\nProcessing done\n"
 
 
 def test_one_line_restores_coffea():

@@ -77,11 +77,12 @@ def test_dask_local_cluster(synthetic_fileset, iterative_run, tmp_path, capsys):
         out = _run(synthetic_fileset, runner.make_executor("dask", client=client), tmp_path / "skims",
                    progress="line")
     assert _cutflows(out) == _cutflows(iterative_run["record"]["output"])
-    # One line, rewritten with \r, ending with the last stage. (Preprocessing may not show:
+    # One line per stage, rewritten with \r, its last version kept. (Preprocessing may not show:
     # coffea caches file metadata, so it is skipped after an earlier test read the same files.)
     printed = capsys.readouterr().out
-    assert printed.endswith("\n") and printed.count("\n") == 1
-    assert printed.split("\r")[-1].startswith("Processing done: ")
+    stages = [text.split("\r")[-1] for text in printed.split("\n")[:-1]]
+    assert printed.endswith("\n") and 1 <= len(stages) <= 2
+    assert stages[-1].startswith("Processing done: ")
     assert _dask.progress is original_progress
     written = set().union(*(o["skim_files"] for o in out.values()))
     assert written and all(os.path.exists(p.replace("file://", "")) for p in written)
