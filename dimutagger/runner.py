@@ -191,6 +191,35 @@ def make_executor(kind, workers=4, scheduler=None, client=None, sidm_spec=None):
     raise ValueError("unknown executor %r (iterative, futures, dask)" % kind)
 
 
+NO_WORKERS = ("%d Dask worker(s) connected after %g s, %d needed. The cluster is not starting workers, and "
+              "every step that needs one would wait for ever. On coffea-casa, check the number of workers in "
+              "the Dask panel; in a terminal, `condor_q` lists the worker jobs (they run as cms-jovyan) and "
+              "`condor_q -allusers -totals` shows how busy the pool is. Run this again to wait again.")
+
+
+def wait_for_workers(client, n_workers=1, timeout=600, log=print):
+    """Wait until `n_workers` Dask workers are connected; return how many are.
+
+    `timeout`: seconds, or None to wait for good. If too few have joined by
+    then, raises RuntimeError (``NO_WORKERS``) instead of leaving the next
+    task to wait for ever, as happened on coffea-casa (2026-12-04 and 07),
+    whose cluster sometimes starts no workers. `log` gets one line if it has
+    to wait.
+    """
+    import asyncio
+
+    have = len(client.nthreads())
+    if have >= n_workers:
+        return have
+    log("Waiting %s for %d Dask worker(s) (%d connected now)"
+        % ("for good" if timeout is None else "up to %g s" % timeout, n_workers, have))
+    try:
+        client.wait_for_workers(n_workers, timeout=timeout)
+    except (TimeoutError, asyncio.TimeoutError):            # distinct before Python 3.11
+        raise RuntimeError(NO_WORKERS % (len(client.nthreads()), timeout, n_workers)) from None
+    return len(client.nthreads())
+
+
 def probe_destination(dest, storage_options=None, client=None, token_file=None):
     """Write, read back and delete a small parquet file in a new directory under `dest`.
 

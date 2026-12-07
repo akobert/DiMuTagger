@@ -200,3 +200,22 @@ def test_dask_files_that_never_open(synthetic_fileset, iterative_run, tmp_path):
     assert logs[1] == [again, checking]                    # now they are cached: only the missing ones to open
     assert logs[2][:3] == [again, "Retrying 2 input file(s) that gave no output", again]
     assert logs[2][3].startswith("WARNING: the retry failed, so these files stay without output: ValueError: ")
+
+
+def test_wait_for_workers():
+    """Returns at once with enough workers, waits for one that joins later, else a RuntimeError saying why."""
+    distributed = pytest.importorskip("distributed")
+    with distributed.LocalCluster(n_workers=0, threads_per_worker=1, processes=False,
+                                  dashboard_address=None) as cluster, distributed.Client(cluster) as client:
+        logs = []
+        with pytest.raises(RuntimeError, match=r"^0 Dask worker\(s\) connected after 0.5 s, 1 needed\. .*condor_q"):
+            runner.wait_for_workers(client, timeout=0.5, log=logs.append)
+        assert logs == ["Waiting up to 0.5 s for 1 Dask worker(s) (0 connected now)"]
+        cluster.scale(1)                                    # joins while waiting (or just before)
+        assert runner.wait_for_workers(client, timeout=60, log=logs.append) == 1
+        assert logs[1:] in ([], ["Waiting up to 60 s for 1 Dask worker(s) (0 connected now)"])
+        del logs[:]
+        assert runner.wait_for_workers(client, timeout=60, log=logs.append) == 1 and logs == []
+        with pytest.raises(RuntimeError, match=r"^1 Dask worker\(s\) connected after 1 s, 2 needed"):
+            runner.wait_for_workers(client, n_workers=2, timeout=1, log=logs.append)
+        assert logs == ["Waiting up to 1 s for 2 Dask worker(s) (1 connected now)"]

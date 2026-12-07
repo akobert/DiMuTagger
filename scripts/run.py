@@ -33,6 +33,8 @@ def parse_args(argv=None):
     parser.add_argument("--workers", type=int, default=4, help="processes for --executor futures")
     parser.add_argument("--scheduler", help="Dask scheduler address (default %s)" % runner.DEFAULT_SCHEDULER)
     parser.add_argument("--sidm-spec", help="pip spec for sidm on Dask workers (default: sidm's make_dask_client)")
+    parser.add_argument("--worker-wait", type=float, default=600,
+                        help="seconds to wait for a first Dask worker before giving up (default 600; 0: for good)")
     parser.add_argument("--chunksize", type=int, default=100_000)
     parser.add_argument("--maxchunks", type=int, help="at most this many chunks per dataset")
     parser.add_argument("--max-files", type=int, help="at most this many files per dataset")
@@ -69,6 +71,11 @@ def main(argv=None):
 
     executor = runner.make_executor(args.executor, workers=args.workers, scheduler=args.scheduler,
                                     sidm_spec=args.sidm_spec)
+    if args.executor == "dask":
+        try:
+            runner.wait_for_workers(executor.client, timeout=args.worker_wait or None)
+        except RuntimeError as error:
+            sys.exit(str(error))
     start = time.time()
     result = runner.run(fileset, proc, executor, chunksize=args.chunksize, maxchunks=args.maxchunks,
                         skipbadfiles=args.skipbadfiles)
