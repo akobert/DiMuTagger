@@ -49,8 +49,16 @@ def load_fileset(fileset, groups=None, roles=None, processes=None, datasets=None
     return out
 
 
-def _zip_package(pkg_dir, top, subpackages=("",)):
-    """The .py files of a package (and of the listed subpackages) as zip bytes, under <top>/."""
+SIDM_SUBPACKAGES = ("", "tools", "definitions")   # the packages sidm's setup.py installs
+SIDM_DATA_DIRS = ("configs", "data")               # its package data (MANIFEST.in)
+
+
+def _zip_package(pkg_dir, top, subpackages=("",), data_dirs=()):
+    """The .py files of a package (and of the listed subpackages) as zip bytes, under <top>/.
+
+    Each of `data_dirs` (relative to the package) goes in whole, every file
+    but __pycache__ and .pyc.
+    """
     import io
     import zipfile
 
@@ -63,6 +71,12 @@ def _zip_package(pkg_dir, top, subpackages=("",)):
             for name in sorted(os.listdir(directory)):
                 if name.endswith(".py"):
                     archive.write(os.path.join(directory, name), "/".join(p for p in (top, sub, name) if p))
+        for sub in data_dirs:
+            for root, dirs, files in os.walk(os.path.join(pkg_dir, sub)):
+                dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+                for name in sorted(f for f in files if not f.endswith(".pyc")):
+                    path = os.path.join(root, name)
+                    archive.write(path, top + "/" + os.path.relpath(path, pkg_dir).replace(os.sep, "/"))
     return buf.getvalue()
 
 
@@ -84,6 +98,82 @@ def ship_package_to_workers(client):
     return path
 
 
+def ship_sidm_to_workers(client):
+    """Copy the sidm package imported here to the Dask workers; returns the zip size in bytes.
+
+    This replaces pip-installing sidm from GitHub on every worker. A new
+    worker sets up its plugins as part of starting, within a time limit, and
+    on coffea-casa (Dec 10) workers doing that ~1 min install were lost about
+    2 minutes after they started; unpacking this zip takes well under a
+    second, without network. The workers then run the same sidm as the
+    notebook and the scheduler.
+
+    The Python files of sidm, sidm.tools and sidm.definitions go, with its
+    configs/ and data/ files (~1 MB zipped), unpacked as real files so that
+    paths from ``sidm.BASE_DIR`` work. A fixed plugin name means workers that
+    join later get it too, and a re-run after an edit replaces it.
+    """
+    import sidm
+
+    sidm_dir = os.path.dirname(os.path.abspath(sidm.__file__))
+    data = _zip_package(sidm_dir, "sidm", SIDM_SUBPACKAGES, SIDM_DATA_DIRS)
+    client.register_plugin(_worker_unpacker("sidm", data), name="sidm-package")
+    return len(data)
+
+
+def _worker_unpacker(name, data):
+    """A worker plugin that unpacks the zip `data` of package `name` and puts it on sys.path.
+
+    Its class is made inside this function, so it is pickled by value: workers
+    load it without dimutagger. The files go under the worker's local
+    directory, in a folder named by their content hash, so an edited package
+    replaces an earlier upload. A package the worker imports from elsewhere is
+    left alone (e.g. installed there, or a LocalCluster sharing the client's
+    process).
+    """
+    from distributed.diagnostics.plugin import WorkerPlugin
+
+    class UnpackPackage(WorkerPlugin):
+        def __init__(self, package, payload):
+            self.package = package
+            self.payload = payload
+
+        def setup(self, worker):
+            import hashlib
+            import importlib
+            import importlib.util
+            import io
+            import os
+            import shutil
+            import sys
+            import zipfile
+
+            name = self.package
+            root = os.path.join(worker.local_directory, "dimutagger-packages")
+
+            def inside(path):
+                return os.path.abspath(path or "").startswith(root + os.sep)
+
+            module = sys.modules.get(name)
+            spec = getattr(module, "__spec__", None) if module is not None else importlib.util.find_spec(name)
+            if spec is not None and not inside(spec.origin):
+                return                                     # importable already, not from an earlier upload
+            target = os.path.join(root, "%s-%s" % (name, hashlib.sha1(self.payload).hexdigest()[:12]))
+            if not os.path.isdir(target):
+                part = target + ".part"
+                shutil.rmtree(part, ignore_errors=True)
+                with zipfile.ZipFile(io.BytesIO(self.payload)) as archive:
+                    archive.extractall(part)
+                os.replace(part, target)
+            sys.path[:] = [target] + [p for p in sys.path if not (inside(p) and os.path.basename(p).startswith(name + "-"))]
+            for loaded in [m for m in sys.modules if m.split(".")[0] == name]:
+                del sys.modules[loaded]
+            importlib.invalidate_caches()
+            importlib.import_module(name)                  # fails here, with the real error, if it can't be imported
+
+    return UnpackPackage(name, data)
+
+
 def ship_packages_to_scheduler(client):
     """Make dimutagger and sidm importable on the Dask scheduler; returns the packages sent.
 
@@ -101,7 +191,7 @@ def ship_packages_to_scheduler(client):
 
     sidm_dir = os.path.dirname(os.path.abspath(sidm.__file__))
     payloads = [("dimutagger", _zip_package(os.path.dirname(os.path.abspath(__file__)), "dimutagger")),
-                ("sidm", _zip_package(sidm_dir, "sidm", ("", "tools", "definitions")))]
+                ("sidm", _zip_package(sidm_dir, "sidm", SIDM_SUBPACKAGES))]
     return client.run_on_scheduler(_scheduler_installer(payloads))
 
 
@@ -151,21 +241,23 @@ def _scheduler_installer(payloads):
 
 
 def make_dask_client(scheduler=None, sidm_spec=None):
-    """Client for coffea-casa's Dask scheduler, with sidm installed on the workers.
+    """Client for coffea-casa's Dask scheduler, with sidm on the workers.
 
-    Default: ``sidm.tools.scaleout.make_dask_client``, which pip-installs SIDM
-    from GitHub (btcardwell/SIDM) on every worker. `sidm_spec` installs another
-    pip spec instead, e.g. ``git+https://github.com/<you>/SIDM.git@<branch>``.
+    Default: the sidm imported here is copied to the workers
+    (``ship_sidm_to_workers``). `sidm_spec` pip-installs a pip spec there
+    instead, e.g. ``git+https://github.com/<you>/SIDM.git@<branch>``; every new
+    worker then runs that install while it starts, and one that takes too long
+    can get the worker shut down (see the README).
     """
-    address = scheduler or DEFAULT_SCHEDULER
+    from dask.distributed import Client
+
+    client = Client(scheduler or DEFAULT_SCHEDULER)
     if sidm_spec is None:
-        from sidm.tools import scaleout
+        ship_sidm_to_workers(client)
+    else:
+        from dask.distributed import PipInstall
 
-        return scaleout.make_dask_client(address)
-    from dask.distributed import Client, PipInstall
-
-    client = Client(address)
-    client.register_plugin(PipInstall(packages=[sidm_spec], pip_options=["--upgrade", "--no-cache-dir"]))
+        client.register_plugin(PipInstall(packages=[sidm_spec], pip_options=["--upgrade", "--no-cache-dir"]))
     return client
 
 
@@ -173,7 +265,7 @@ def make_executor(kind, workers=4, scheduler=None, client=None, sidm_spec=None):
     """IterativeExecutor, FuturesExecutor(workers) or DaskExecutor(client).
 
     For dask, pass a `client` (whose workers can already import sidm), or a
-    `scheduler` address: then ``make_dask_client`` installs sidm there.
+    `scheduler` address: then ``make_dask_client`` copies sidm there.
     dimutagger itself is always shipped to the workers, and dimutagger and
     sidm to the scheduler (``ship_packages_to_scheduler``).
     """

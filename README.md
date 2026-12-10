@@ -90,9 +90,13 @@ into your home and `pip install --user -e <SIDM clone>`). `--user` puts it in
 `~/.local`, inside your home directory, which survives server restarts; a plain
 `pip install` goes into the image and is gone after a restart. SIDM's
 `setup.py` declares no dependencies, so this installs nothing else: use the
-image's coffea. The Dask workers get sidm from
-`sidm.tools.scaleout.make_dask_client` (pip install from GitHub) and DiMuTagger
-as a zip uploaded by `runner.ship_package_to_workers`. The Dask scheduler runs
+image's coffea. The Dask workers get a copy of the pod's sidm from
+`runner.make_dask_client` (`runner.ship_sidm_to_workers`: its Python files and
+its `configs/` and `data/` files, unpacked on each worker as it starts), so they
+run the same sidm as the notebook, and DiMuTagger as a zip uploaded by
+`runner.ship_package_to_workers`. Until 2026-12-10 the workers pip-installed
+sidm from GitHub as they started; `make_dask_client(sidm_spec=...)` (notebook
+`SIDM_SPEC`, `run.py --sidm-spec`) still does that. The Dask scheduler runs
 in its own pod, and recent Dask unpickles every task graph there; coffea's
 processing tasks carry `DiMuSchema` (dimutagger, built on sidm's schema), so
 `runner.ship_packages_to_scheduler` sends both packages' Python files there as
@@ -431,5 +435,23 @@ Still open:
   up to 25 workers before Dask gives up on it, instead of 4
   (`runner.tolerate_lost_workers`, `run(allowed_failures=...)`). A fixed
   number of workers in the Dask panel avoids the cancellations altogether.
+- Later on 2026-12-10 a run stopped at 934 of 1126 preprocessed files and
+  waited 3 h with no workers. Every worker job had exited by itself (condor
+  "completed", exit code 1, ~200 MB used) 1.3–2.5 min after it started, on
+  both red-cac441 and red-cac442; one was held with a Docker "failed to set up
+  container networking" error. Workers started without our plugins lived on
+  (over 7 min); one that started after the notebook had registered the sidm
+  pip install was gone within 1.5 min, while a worker already running took the
+  install (55 s) and survived. Most likely cause: a new worker sets up its
+  plugins as part of starting, within a time limit (Dask's `death_timeout`),
+  and the install used most of it. sidm is now copied from the notebook
+  instead (`runner.ship_sidm_to_workers`), which takes well under a second.
+  The cluster also keeps counting ended jobs as its workers (the name mismatch
+  above): once its maximum of 50 had all ended, it started no more, and "Lost
+  all workers" had discarded every finished result. Only a server relaunch
+  recovers from that. Reported to UNL tech support. To look: the Dask
+  scheduler runs in the same process as the cluster object, so
+  `client.run_on_scheduler` can find it (`gc`) and read its planned workers,
+  their condor job ids and its scaling log.
 - Histogram ranges on full samples.
 - Run 3: no LLPNanoAODs yet; era is carried as metadata only.

@@ -3,7 +3,8 @@
 The Dask test uses a LocalCluster whose worker processes cannot import
 dimutagger from the repository, as on coffea-casa: it reaches them only through
 the zip that runner.ship_package_to_workers uploads. sidm stays importable on
-the workers (on coffea-casa, sidm's make_dask_client pip-installs it there).
+those workers; test_dask_workers_without_sidm has workers without it, as on
+coffea-casa, where runner.make_dask_client copies it to them.
 
 coffea-casa's scheduler also runs apart, without dimutagger or sidm, and recent
 Dask unpickles task graphs there. test_dask_scheduler_without_packages starts
@@ -13,6 +14,7 @@ hangs after preprocessing.
 """
 
 import concurrent.futures
+import contextlib
 import glob
 import os
 import subprocess
@@ -105,30 +107,34 @@ def _importable_check():
     return importable
 
 
-@pytest.fixture
-def split_cluster(tmp_path):
-    """Scheduler that imports neither dimutagger nor sidm, one worker with sidm only (coffea-casa's layout)."""
-    distributed = pytest.importorskip("distributed")
-    workdir = tmp_path / "cluster"
+@contextlib.contextmanager
+def _separate_processes(workdir, worker_path):
+    """A scheduler, and a function that starts a worker, each in its own process without the tests' PYTHONPATH.
+
+    The workers get `worker_path` as PYTHONPATH. Yields (scheduler file, start_worker).
+    """
     workdir.mkdir()
     sched_file = str(workdir / "scheduler.json")
     clean = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    logs = [open(str(workdir / name), "w") for name in ("scheduler.log", "worker.log")]
-    procs = [subprocess.Popen([sys.executable, "-m", "distributed.cli.dask_scheduler", "--scheduler-file", sched_file,
-                               "--no-dashboard", "--port", "0"], cwd=str(workdir), env=clean,
-                              stdout=logs[0], stderr=subprocess.STDOUT)]
+    procs, logs = [], []
+
+    def start(args, log_name, env):
+        logs.append(open(str(workdir / log_name), "w"))
+        procs.append(subprocess.Popen([sys.executable, "-m"] + args, cwd=str(workdir), env=env,
+                                      stdout=logs[-1], stderr=subprocess.STDOUT))
+
+    def start_worker():
+        start(["distributed.cli.dask_worker", "--scheduler-file", sched_file, "--nthreads", "1", "--no-dashboard"],
+              "worker-%d.log" % len(procs), dict(clean, PYTHONPATH=worker_path))
+
     try:
+        start(["distributed.cli.dask_scheduler", "--scheduler-file", sched_file, "--no-dashboard", "--port", "0"],
+              "scheduler.log", clean)
         for _ in range(150):
             if os.path.exists(sched_file):
                 break
             time.sleep(0.2)
-        worker_env = dict(clean, PYTHONPATH=os.environ.get("SIDM_PATH", ""))
-        procs.append(subprocess.Popen([sys.executable, "-m", "distributed.cli.dask_worker", "--scheduler-file",
-                                       sched_file, "--nthreads", "1", "--no-dashboard"], cwd=str(workdir),
-                                      env=worker_env, stdout=logs[1], stderr=subprocess.STDOUT))
-        with distributed.Client(scheduler_file=sched_file, timeout="30s") as client:
-            client.wait_for_workers(1, timeout=60)
-            yield client
+        yield sched_file, start_worker
     finally:
         for proc in procs:
             proc.terminate()
@@ -138,6 +144,28 @@ def split_cluster(tmp_path):
             log.close()
 
 
+@pytest.fixture
+def split_cluster(tmp_path):
+    """Scheduler that imports neither dimutagger nor sidm, one worker with sidm only."""
+    distributed = pytest.importorskip("distributed")
+    with _separate_processes(tmp_path / "cluster", os.environ.get("SIDM_PATH", "")) as (sched_file, start_worker):
+        start_worker()
+        with distributed.Client(scheduler_file=sched_file, timeout="30s") as client:
+            client.wait_for_workers(1, timeout=60)
+            yield client
+
+
+def _run_or_fail(client, fileset_path, executor, skim_dest, timeout=180):
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    try:
+        return pool.submit(_run, fileset_path, executor, skim_dest).result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        errors = [m for level, m in client.get_scheduler_logs(n=200) if level == "ERROR"]
+        pytest.fail("run hung; scheduler errors: %s" % errors)
+    finally:
+        pool.shutdown(wait=False)
+
+
 def test_dask_scheduler_without_packages(split_cluster, synthetic_fileset, iterative_run, tmp_path):
     client = split_cluster
     importable = _importable_check()
@@ -145,18 +173,104 @@ def test_dask_scheduler_without_packages(split_cluster, synthetic_fileset, itera
     assert scheduler_had[0] is False and [v[0] for v in client.run(importable).values()] == [False]
     executor = runner.make_executor("dask", client=client)
     assert client.run_on_scheduler(importable) == [True, True]
-    pool = concurrent.futures.ThreadPoolExecutor(1)
-    try:
-        out = pool.submit(_run, synthetic_fileset, executor, tmp_path / "skims").result(timeout=180)
-    except concurrent.futures.TimeoutError:
-        errors = [m for level, m in client.get_scheduler_logs(n=200) if level == "ERROR"]
-        pytest.fail("run hung; scheduler errors: %s" % errors)
-    finally:
-        pool.shutdown(wait=False)
+    out = _run_or_fail(client, synthetic_fileset, executor, tmp_path / "skims")
     assert _cutflows(out) == _cutflows(iterative_run["record"]["output"])
     expected = ["dimutagger"] + (["sidm"] if not scheduler_had[1] else [])
     assert runner.ship_packages_to_scheduler(client) == expected        # a re-send replaces the earlier upload
     assert client.run_on_scheduler(importable) == [True, True]
+
+
+def _sidm_check():
+    """A function giving where a worker's sidm comes from and whether its configs/ files are there."""
+
+    def check():
+        import os
+
+        import sidm
+
+        configs = os.path.join(sidm.BASE_DIR, "configs")
+        return sidm.__file__, os.path.isdir(configs) and any(f.endswith(".yaml") for f in os.listdir(configs))
+
+    return check
+
+
+def test_dask_workers_without_sidm(tmp_path, synthetic_fileset, iterative_run):
+    """coffea-casa's layout: neither package on the scheduler or the workers.
+
+    make_dask_client copies sidm to the workers, with its data files, also to
+    a worker that joins afterwards (it sets the copy up while it starts).
+    """
+    distributed = pytest.importorskip("distributed")
+    importable = _importable_check()
+    with _separate_processes(tmp_path / "cluster", "") as (sched_file, start_worker):
+        start_worker()
+        with distributed.Client(scheduler_file=sched_file, timeout="30s") as probe:
+            probe.wait_for_workers(1, timeout=60)
+            had = list(probe.run(importable).values())
+            address = probe.scheduler.address
+        if had[0][1]:
+            pytest.skip("sidm is installed where the workers find it: nothing to copy")
+        client = runner.make_dask_client(address)
+        try:
+            start_worker()
+            client.wait_for_workers(2, timeout=60)
+            found = list(client.run(_sidm_check()).values())
+            assert len(found) == 2 and all("dimutagger-packages" in path and configs for path, configs in found)
+            out = _run_or_fail(client, synthetic_fileset, runner.make_executor("dask", client=client), tmp_path / "skims")
+        finally:
+            client.close()
+    assert _cutflows(out) == _cutflows(iterative_run["record"]["output"])
+
+
+def _fake_package(tmp_path, top, init, version):
+    pkg = tmp_path / ("v%d" % version) / top
+    (pkg / "data" / "deep" / "__pycache__").mkdir(parents=True)
+    (pkg / "__init__.py").write_text(init)
+    (pkg / "data" / "deep" / "note.txt").write_text("version %d" % version)
+    (pkg / "data" / "deep" / "__pycache__" / "x.pyc").write_text("")
+    (pkg / "data" / "old.pyc").write_text("")
+    (pkg / "not_listed").mkdir()
+    (pkg / "not_listed" / "big.txt").write_text("")
+    return runner._zip_package(str(pkg), top, data_dirs=("data",))
+
+
+def _fake_check():
+    def check():
+        import os
+
+        import dimutagger_fakepkg as pkg
+
+        with open(os.path.join(os.path.dirname(pkg.__file__), "data", "deep", "note.txt")) as handle:
+            return pkg.VERSION, handle.read()
+
+    return check
+
+
+def test_zip_package_data_dirs(tmp_path):
+    import io
+    import zipfile
+
+    data = _fake_package(tmp_path, "dimutagger_fakepkg", "VERSION = 1\n", 1)
+    assert sorted(zipfile.ZipFile(io.BytesIO(data)).namelist()) == [
+        "dimutagger_fakepkg/__init__.py", "dimutagger_fakepkg/data/deep/note.txt"]
+
+
+def test_worker_unpacker(tmp_path):
+    distributed = pytest.importorskip("distributed")
+    with distributed.LocalCluster(n_workers=1, threads_per_worker=1, processes=True,
+                                  dashboard_address=None) as cluster, distributed.Client(cluster) as client:
+        for version in (1, 2):
+            data = _fake_package(tmp_path, "dimutagger_fakepkg", "VERSION = %d\n" % version, version)
+            client.register_plugin(runner._worker_unpacker("dimutagger_fakepkg", data), name="fake")
+            assert list(client.run(_fake_check()).values()) == [(version, "version %d" % version)]   # 2 replaces 1
+        cluster.scale(2)
+        client.wait_for_workers(2, timeout=60)
+        assert list(client.run(_fake_check()).values()) == [(2, "version 2")] * 2      # a later worker gets it too
+        # A package the workers import from elsewhere is left alone.
+        where = client.run(_sidm_check())
+        fake_sidm = _fake_package(tmp_path / "sidm", "sidm", "FAKE = True\n", 3)
+        client.register_plugin(runner._worker_unpacker("sidm", fake_sidm), name="fake-sidm")
+        assert client.run(_sidm_check()) == where
 
 
 def test_dask_files_that_never_open(synthetic_fileset, iterative_run, tmp_path):

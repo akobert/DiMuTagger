@@ -32,7 +32,7 @@ def parse_args(argv=None):
     parser.add_argument("--executor", choices=["iterative", "futures", "dask"], default="iterative")
     parser.add_argument("--workers", type=int, default=4, help="processes for --executor futures")
     parser.add_argument("--scheduler", help="Dask scheduler address (default %s)" % runner.DEFAULT_SCHEDULER)
-    parser.add_argument("--sidm-spec", help="pip spec for sidm on Dask workers (default: sidm's make_dask_client)")
+    parser.add_argument("--sidm-spec", help="pip spec to install sidm on the Dask workers (default: copy the local sidm there)")
     parser.add_argument("--worker-wait", type=float, default=600,
                         help="seconds to wait for a first Dask worker before giving up (default 600; 0: for good)")
     parser.add_argument("--chunksize", type=int, default=100_000)
