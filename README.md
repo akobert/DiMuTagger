@@ -417,5 +417,17 @@ Still open:
   the worker count (`print(client)`), `condor_q` (worker jobs run as
   `cms-jovyan`), `condor_q -allusers -totals`, and `condor_history <job>` for
   a worker named `htcondor--<job>.0--`.
+- On 2026-12-10, with workers back and adaptive scaling (the default after
+  every server relaunch), the run failed the same way at the very end of
+  preprocessing (1067 of 1126 files, 22 min). The scheduler log showed 4
+  workers dropping within 5 s while running the same task, and
+  `condor_history` gave "via condor_rm (by user cms-jovyan)" for all four
+  (about 160 MB used of 4096 MB): when it scales down, the cluster cancels its
+  own busy workers. Its retire call lists the names it gave its workers
+  (`CoffeaCasaCluster-N`, up to 136 in that run) and the names they register
+  with (`htcondor--<job>.0--`), which never match. A run now lets a task lose
+  up to 25 workers before Dask gives up on it, instead of 4
+  (`runner.tolerate_lost_workers`, `run(allowed_failures=...)`). A fixed
+  number of workers in the Dask panel avoids the cancellations altogether.
 - Histogram ranges on full samples.
 - Run 3: no LLPNanoAODs yet; era is carried as metadata only.

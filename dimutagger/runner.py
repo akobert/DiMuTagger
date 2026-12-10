@@ -1,5 +1,6 @@
 """Running DiMuProcessor: shared by scripts/run.py and the coffea-casa notebook."""
 
+import contextlib
 import copy
 import fnmatch
 import json
@@ -220,6 +221,42 @@ def wait_for_workers(client, n_workers=1, timeout=600, log=print):
     return len(client.nthreads())
 
 
+ALLOWED_FAILURES = 25   # workers a task may lose during a run before Dask gives up on it (its default: 3)
+
+
+@contextlib.contextmanager
+def tolerate_lost_workers(client, allowed_failures=ALLOWED_FAILURES, log=print):
+    """Within the block, Dask gives a task up only after losing `allowed_failures` + 1 workers on it.
+
+    Dask's scheduler fails a run with KilledWorker when the 4th worker running
+    the same task disappears. On coffea-casa the adaptive cluster cancels busy
+    workers itself when it scales down (``condor_rm`` by cms-jovyan, 2026-12-07
+    and 10), so at the end of a stage one task can lose 4 workers in seconds.
+    The scheduler reads its limit while it runs, so it is raised here and put
+    back after the block. Nothing changes without a `client` or with
+    `allowed_failures` None; if the scheduler refuses, `log` gets a warning and
+    the block runs with the scheduler's own limit.
+    """
+    def swap(new, dask_scheduler=None):                    # a local function: pickled by value
+        old, dask_scheduler.allowed_failures = dask_scheduler.allowed_failures, new
+        return old
+
+    old = None
+    if client is not None and allowed_failures is not None:
+        try:
+            old = client.run_on_scheduler(swap, allowed_failures)
+        except Exception as error:
+            log("WARNING: could not raise how many lost workers a task may have: %s" % describe_error(error))
+    try:
+        yield
+    finally:
+        if old is not None:
+            try:
+                client.run_on_scheduler(swap, old)
+            except Exception:                               # the run's own error matters more
+                pass
+
+
 def probe_destination(dest, storage_options=None, client=None, token_file=None):
     """Write, read back and delete a small parquet file in a new directory under `dest`.
 
@@ -299,7 +336,7 @@ EMPTY_REDUCTION = "Empty list provided to reduction"
 
 def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None,
         skipbadfiles=False, savemetrics=True, progress="auto", retry_skipped=1, check_skipped=True,
-        log=print):
+        allowed_failures=ALLOWED_FAILURES, log=print):
     """Run the processor; return {"output", "metrics", "skipped_files", "recovered_files", "skip_reasons"}.
 
     `skipbadfiles`: True skips input files that cannot be opened or are
@@ -331,7 +368,13 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
     When coffea's Dask preprocessing fails with ``EMPTY_REDUCTION`` (see
     there), a pass is run once more with no cached file metadata, so that the
     files that open are preprocessed with those that do not.
-    ``skipped_report`` turns all of this into lines to print. `log` gets one
+    ``skipped_report`` turns all of this into lines to print.
+
+    With a Dask executor, a task may lose up to `allowed_failures` workers
+    while each pass runs before Dask fails the run with KilledWorker (default
+    ``ALLOWED_FAILURES``; None keeps the scheduler's own limit, 3 by default):
+    coffea-casa's adaptive cluster cancels busy workers when it scales down
+    (``tolerate_lost_workers``). `log` gets one
     line before each of these steps.
 
     `progress`, for the Dask executor: "line" shows only the current stage on
@@ -348,6 +391,7 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
 
     if progress not in SETTINGS:
         raise ValueError("progress must be one of %s, not %r" % (", ".join(SETTINGS), progress))
+    client = getattr(executor, "client", None)
 
     def one_pass(files):
         def call(**options):
@@ -360,7 +404,7 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
                 savemetrics=savemetrics,
                 **options,
             )
-            with for_setting(progress):
+            with for_setting(progress), tolerate_lost_workers(client, allowed_failures, log=log):
                 return runner(files, processor_instance=processor_instance)
 
         try:

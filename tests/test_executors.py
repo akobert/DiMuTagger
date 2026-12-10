@@ -219,3 +219,72 @@ def test_wait_for_workers():
         with pytest.raises(RuntimeError, match=r"^1 Dask worker\(s\) connected after 1 s, 2 needed"):
             runner.wait_for_workers(client, n_workers=2, timeout=1, log=logs.append)
         assert logs == ["Waiting up to 1 s for 2 Dask worker(s) (1 connected now)"]
+
+
+def test_tolerate_lost_workers(synthetic_fileset, monkeypatch):
+    """A run raises the scheduler's allowed failures while it runs and puts the old limit back after."""
+    import contextlib
+
+    distributed = pytest.importorskip("distributed")
+    from coffea import processor
+
+    seen = []
+    real = runner.tolerate_lost_workers
+
+    @contextlib.contextmanager
+    def spy(client, allowed_failures, log=print):
+        with real(client, allowed_failures, log=log):
+            seen.append(client.run_on_scheduler(lambda dask_scheduler: dask_scheduler.allowed_failures))
+            yield
+
+    with distributed.LocalCluster(n_workers=1, threads_per_worker=1, processes=False,
+                                  dashboard_address=None) as cluster, distributed.Client(cluster) as client:
+        default = cluster.scheduler.allowed_failures
+        with runner.tolerate_lost_workers(client, 25):
+            assert cluster.scheduler.allowed_failures == 25
+        assert cluster.scheduler.allowed_failures == default
+        with pytest.raises(RuntimeError, match="run failed"):
+            with runner.tolerate_lost_workers(client, 7):
+                raise RuntimeError("run failed")
+        assert cluster.scheduler.allowed_failures == default    # put back after an error too
+
+        monkeypatch.setattr(runner, "tolerate_lost_workers", spy)
+        runner.run(runner.load_fileset(synthetic_fileset), DiMuProcessor(load_config()),
+                   processor.DaskExecutor(client=client), maxchunks=1, progress="rich")
+        assert seen == [runner.ALLOWED_FAILURES] and cluster.scheduler.allowed_failures == default
+
+    class Refuses:
+        def run_on_scheduler(self, *args, **kwargs):
+            raise OSError("not allowed")
+
+    logged = []
+    with real(None, 25, log=logged.append):
+        logged.append("no client: block runs")
+    with real(Refuses(), 25, log=logged.append):
+        logged.append("refused: block runs")
+    assert logged == ["no client: block runs",
+                      "WARNING: could not raise how many lost workers a task may have: OSError: not allowed",
+                      "refused: block runs"]
+
+
+def test_task_survives_lost_workers(tmp_path):
+    """Dask's default limit fails a task whose worker dies 4 times (as on coffea-casa); the raised one does not."""
+    distributed = pytest.importorskip("distributed")
+    marker = str(tmp_path / "deaths")
+
+    def dies_first(times, marker):                         # kills its worker process the first `times` times
+        import os
+        deaths = os.path.getsize(marker) if os.path.exists(marker) else 0
+        if deaths < times:
+            with open(marker, "a") as handle:
+                handle.write("x")
+            os._exit(1)
+        return deaths
+
+    with distributed.LocalCluster(n_workers=1, threads_per_worker=1, processes=True,
+                                  dashboard_address=None) as cluster, distributed.Client(cluster) as client:
+        with pytest.raises(distributed.KilledWorker):
+            client.submit(dies_first, 4, marker, pure=False).result(timeout=120)
+        os.remove(marker)
+        with runner.tolerate_lost_workers(client):
+            assert client.submit(dies_first, 4, marker, pure=False).result(timeout=120) == 4
