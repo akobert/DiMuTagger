@@ -201,11 +201,14 @@ NO_WORKERS = ("%d Dask worker(s) connected after %g s, %d needed. The cluster is
 def wait_for_workers(client, n_workers=1, timeout=600, log=print):
     """Wait until `n_workers` Dask workers are connected; return how many are.
 
-    `timeout`: seconds, or None to wait for good. If too few have joined by
-    then, raises RuntimeError (``NO_WORKERS``) instead of leaving the next
-    task to wait for ever, as happened on coffea-casa (2026-12-04 and 07),
-    whose cluster sometimes starts no workers. `log` gets one line if it has
-    to wait.
+    An adaptive cluster (coffea-casa's default) starts workers only for work,
+    and may keep none while idle, so `n_workers` small tasks are queued while
+    waiting and cancelled after. More than one worker then joins only if the
+    cluster's minimum or its scaling gives them. `timeout`: seconds, or None to
+    wait for good. If too few have joined by then, raises RuntimeError
+    (``NO_WORKERS``) instead of leaving the next task to wait for ever, as
+    happened on coffea-casa on 2026-12-04, when its cluster started no workers
+    even for a waiting task. `log` gets one line if it has to wait.
     """
     import asyncio
 
@@ -214,10 +217,13 @@ def wait_for_workers(client, n_workers=1, timeout=600, log=print):
         return have
     log("Waiting %s for %d Dask worker(s) (%d connected now)"
         % ("for good" if timeout is None else "up to %g s" % timeout, n_workers, have))
+    nudges = [client.submit(lambda i: i, i, pure=False) for i in range(n_workers)]   # pickled by value
     try:
         client.wait_for_workers(n_workers, timeout=timeout)
     except (TimeoutError, asyncio.TimeoutError):            # distinct before Python 3.11
         raise RuntimeError(NO_WORKERS % (len(client.nthreads()), timeout, n_workers)) from None
+    finally:
+        client.cancel(nudges)
     return len(client.nthreads())
 
 

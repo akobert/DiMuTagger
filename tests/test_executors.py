@@ -221,6 +221,18 @@ def test_wait_for_workers():
         assert logs == ["Waiting up to 1 s for 2 Dask worker(s) (1 connected now)"]
 
 
+def test_wait_for_workers_adaptive():
+    """An adaptive cluster with no minimum starts a worker only for work: the wait queues some, then cancels it."""
+    distributed = pytest.importorskip("distributed")
+    with distributed.LocalCluster(n_workers=0, threads_per_worker=1, processes=False,
+                                  dashboard_address=None) as cluster, distributed.Client(cluster) as client:
+        cluster.adapt(minimum=0, maximum=2, interval="200ms")
+        logs = []
+        assert runner.wait_for_workers(client, timeout=60, log=logs.append) >= 1
+        assert logs == ["Waiting up to 60 s for 1 Dask worker(s) (0 connected now)"]
+        assert not client.run_on_scheduler(lambda dask_scheduler: [k for k, ts in dask_scheduler.tasks.items()
+                                                                   if ts.state != "released"])
+
 def test_tolerate_lost_workers(synthetic_fileset, monkeypatch):
     """A run raises the scheduler's allowed failures while it runs and puts the old limit back after."""
     import contextlib

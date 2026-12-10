@@ -129,7 +129,9 @@ with a `--skim-dest` the workers can write (an EOS area, see below), or use
 [`notebooks/coffea_casa.ipynb`](notebooks/coffea_casa.ipynb), which runs all of the above.
 With Dask, both first wait up to 10 minutes for a worker (`WORKER_WAIT` in the
 notebook, `--worker-wait` for `run.py`; `runner.wait_for_workers`) and stop
-with what to check if none joins, instead of hanging at the first task.
+with what to check if none joins, instead of hanging at the first task. The
+wait queues a small task meanwhile: coffea-casa's adaptive cluster starts
+workers only for work, and after a server relaunch it may have none.
 The notebook's `MAX_FILES` can also differ per sample, e.g. `{"QCD_*": 10, "*": 1}`
 (the first matching pattern wins). With `SKIP_BAD_FILES` (notebook, default on) or
 `run.py --skipbadfiles`, input files that cannot be opened or are corrupt are
