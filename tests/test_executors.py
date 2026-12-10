@@ -226,6 +226,7 @@ def _fake_package(tmp_path, top, init, version):
     pkg = tmp_path / ("v%d" % version) / top
     (pkg / "data" / "deep" / "__pycache__").mkdir(parents=True)
     (pkg / "__init__.py").write_text(init)
+    (pkg / "sub.py").write_text("VALUE = %d\n" % version)
     (pkg / "data" / "deep" / "note.txt").write_text("version %d" % version)
     (pkg / "data" / "deep" / "__pycache__" / "x.pyc").write_text("")
     (pkg / "data" / "old.pyc").write_text("")
@@ -234,14 +235,17 @@ def _fake_package(tmp_path, top, init, version):
     return runner._zip_package(str(pkg), top, data_dirs=("data",))
 
 
-def _fake_check():
+def _fake_check(data=True):
     def check():
         import os
 
         import dimutagger_fakepkg as pkg
+        from dimutagger_fakepkg import sub
 
+        if not data:                                       # inside a zip: no data files to open
+            return pkg.VERSION, sub.VALUE
         with open(os.path.join(os.path.dirname(pkg.__file__), "data", "deep", "note.txt")) as handle:
-            return pkg.VERSION, handle.read()
+            return pkg.VERSION, sub.VALUE, handle.read()
 
     return check
 
@@ -252,7 +256,7 @@ def test_zip_package_data_dirs(tmp_path):
 
     data = _fake_package(tmp_path, "dimutagger_fakepkg", "VERSION = 1\n", 1)
     assert sorted(zipfile.ZipFile(io.BytesIO(data)).namelist()) == [
-        "dimutagger_fakepkg/__init__.py", "dimutagger_fakepkg/data/deep/note.txt"]
+        "dimutagger_fakepkg/__init__.py", "dimutagger_fakepkg/data/deep/note.txt", "dimutagger_fakepkg/sub.py"]
 
 
 def test_worker_unpacker(tmp_path):
@@ -262,15 +266,39 @@ def test_worker_unpacker(tmp_path):
         for version in (1, 2):
             data = _fake_package(tmp_path, "dimutagger_fakepkg", "VERSION = %d\n" % version, version)
             client.register_plugin(runner._worker_unpacker("dimutagger_fakepkg", data), name="fake")
-            assert list(client.run(_fake_check()).values()) == [(version, "version %d" % version)]   # 2 replaces 1
+            assert list(client.run(_fake_check()).values()) == [(version, version, "version %d" % version)]  # 2 replaces 1
         cluster.scale(2)
         client.wait_for_workers(2, timeout=60)
-        assert list(client.run(_fake_check()).values()) == [(2, "version 2")] * 2      # a later worker gets it too
+        assert list(client.run(_fake_check()).values()) == [(2, 2, "version 2")] * 2   # a later worker gets it too
         # A package the workers import from elsewhere is left alone.
         where = client.run(_sidm_check())
         fake_sidm = _fake_package(tmp_path / "sidm", "sidm", "FAKE = True\n", 3)
         client.register_plugin(runner._worker_unpacker("sidm", fake_sidm), name="fake-sidm")
         assert client.run(_sidm_check()) == where
+
+
+def test_worker_unpacker_replaces_upload_file(tmp_path):
+    """A worker that loaded a package through Dask's UploadFile (DiMuTagger before 2026-12-10) gets the new one.
+
+    UploadFile reloads only the top-level package, so a running worker kept the
+    submodules it had imported; the unpacker drops them.
+    """
+    distributed = pytest.importorskip("distributed")
+    from distributed.diagnostics.plugin import UploadFile
+
+    old = tmp_path / "old" / "dimutagger_fakepkg.zip"
+    old.parent.mkdir()
+    old.write_bytes(_fake_package(tmp_path, "dimutagger_fakepkg", "VERSION = 1\n", 1))
+    with distributed.LocalCluster(n_workers=1, threads_per_worker=1, processes=True,
+                                  dashboard_address=None) as cluster, distributed.Client(cluster) as client:
+        client.register_plugin(UploadFile(str(old), load=True), name="dimutagger-package")
+        assert list(client.run(_fake_check(data=False)).values()) == [(1, 1)]
+        data = _fake_package(tmp_path, "dimutagger_fakepkg", "VERSION = 2\n", 2)
+        client.register_plugin(runner._worker_unpacker("dimutagger_fakepkg", data), name="dimutagger-package")
+        assert list(client.run(_fake_check()).values()) == [(2, 2, "version 2")]
+        cluster.scale(2)
+        client.wait_for_workers(2, timeout=60)
+        assert list(client.run(_fake_check()).values()) == [(2, 2, "version 2")] * 2
 
 
 def test_dask_files_that_never_open(synthetic_fileset, iterative_run, tmp_path):

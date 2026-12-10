@@ -81,21 +81,18 @@ def _zip_package(pkg_dir, top, subpackages=("",), data_dirs=()):
 
 
 def ship_package_to_workers(client):
-    """Zip dimutagger and upload it to the Dask workers; returns the zip path.
+    """Copy dimutagger to the Dask workers; returns the zip size in bytes.
 
-    Workers on coffea-casa don't see your home directory. The zip goes in
-    through an ``UploadFile`` worker plugin with a fixed name, so workers that
-    join later get it too and a re-run after an edit replaces it.
+    Workers on coffea-casa don't see your home directory. The package goes in
+    through a worker plugin with a fixed name (``_worker_unpacker``), so
+    workers that join later get it too, and a re-run after an edit replaces
+    the whole package on workers already running. (Until 2026-12-10 this was
+    Dask's ``UploadFile``, which reloads only the top-level package: running
+    workers kept their old ``dimutagger.processor``.)
     """
-    import tempfile
-
-    from distributed.diagnostics.plugin import UploadFile
-
-    path = os.path.join(tempfile.mkdtemp(prefix="dimutagger-"), "dimutagger.zip")
-    with open(path, "wb") as handle:
-        handle.write(_zip_package(os.path.dirname(os.path.abspath(__file__)), "dimutagger"))
-    client.register_plugin(UploadFile(path, load=True), name="dimutagger-package")
-    return path
+    data = _zip_package(os.path.dirname(os.path.abspath(__file__)), "dimutagger")
+    client.register_plugin(_worker_unpacker("dimutagger", data), name="dimutagger-package")
+    return len(data)
 
 
 def ship_sidm_to_workers(client):
@@ -126,10 +123,11 @@ def _worker_unpacker(name, data):
 
     Its class is made inside this function, so it is pickled by value: workers
     load it without dimutagger. The files go under the worker's local
-    directory, in a folder named by their content hash, so an edited package
-    replaces an earlier upload. A package the worker imports from elsewhere is
-    left alone (e.g. installed there, or a LocalCluster sharing the client's
-    process).
+    directory, in a folder named by their content hash. An earlier upload (any
+    copy in the worker's local directory, e.g. an ``UploadFile`` zip) is
+    replaced, its modules dropped so that every submodule loads anew. A
+    package the worker imports from elsewhere is left alone (e.g. installed
+    there, or a LocalCluster sharing the client's process).
     """
     from distributed.diagnostics.plugin import WorkerPlugin
 
@@ -149,14 +147,19 @@ def _worker_unpacker(name, data):
             import zipfile
 
             name = self.package
-            root = os.path.join(worker.local_directory, "dimutagger-packages")
+            local = os.path.abspath(worker.local_directory)
+            root = os.path.join(local, "dimutagger-packages")
 
-            def inside(path):
-                return os.path.abspath(path or "").startswith(root + os.sep)
+            def uploaded(path):                            # a copy some upload put in the local directory
+                return os.path.abspath(path or "").startswith(local + os.sep)
+
+            def earlier(path):
+                base = os.path.basename(path)
+                return uploaded(path) and (base.startswith(name + "-") or base == name + ".zip")
 
             module = sys.modules.get(name)
             spec = getattr(module, "__spec__", None) if module is not None else importlib.util.find_spec(name)
-            if spec is not None and not inside(spec.origin):
+            if spec is not None and not uploaded(spec.origin):
                 return                                     # importable already, not from an earlier upload
             target = os.path.join(root, "%s-%s" % (name, hashlib.sha1(self.payload).hexdigest()[:12]))
             if not os.path.isdir(target):
@@ -165,7 +168,7 @@ def _worker_unpacker(name, data):
                 with zipfile.ZipFile(io.BytesIO(self.payload)) as archive:
                     archive.extractall(part)
                 os.replace(part, target)
-            sys.path[:] = [target] + [p for p in sys.path if not (inside(p) and os.path.basename(p).startswith(name + "-"))]
+            sys.path[:] = [target] + [p for p in sys.path if not earlier(p)]
             for loaded in [m for m in sys.modules if m.split(".")[0] == name]:
                 del sys.modules[loaded]
             importlib.invalidate_caches()

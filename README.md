@@ -93,8 +93,8 @@ into your home and `pip install --user -e <SIDM clone>`). `--user` puts it in
 image's coffea. The Dask workers get a copy of the pod's sidm from
 `runner.make_dask_client` (`runner.ship_sidm_to_workers`: its Python files and
 its `configs/` and `data/` files, unpacked on each worker as it starts), so they
-run the same sidm as the notebook, and DiMuTagger as a zip uploaded by
-`runner.ship_package_to_workers`. Until 2026-12-10 the workers pip-installed
+run the same sidm as the notebook, and DiMuTagger the same way
+(`runner.ship_package_to_workers`). Until 2026-12-10 the workers pip-installed
 sidm from GitHub as they started; `make_dask_client(sidm_spec=...)` (notebook
 `SIDM_SPEC`, `run.py --sidm-spec`) still does that. The Dask scheduler runs
 in its own pod, and recent Dask unpickles every task graph there; coffea's
@@ -462,6 +462,10 @@ Still open:
   added. The processor now rounds those edges to 12 significant digits
   (`processor._round_edges`), so every machine gets the same ones. Outputs
   saved before that have the unrounded edges (different by < 1e-12) and can't
-  be added to newer ones.
+  be added to newer ones. The first rerun after that fix still failed: workers
+  left running from the earlier run kept the old processor, because Dask's
+  `UploadFile`, which shipped DiMuTagger then, reloads only the top-level
+  package. DiMuTagger now goes to the workers like sidm, and a new upload
+  replaces every module on workers already running.
 - Histogram ranges on full samples.
 - Run 3: no LLPNanoAODs yet; era is carried as metadata only.
