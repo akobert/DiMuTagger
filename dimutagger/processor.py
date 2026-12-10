@@ -49,9 +49,24 @@ LLP_EFF_TYPES = ("any",) + tuple(cands.PAIR_NAMES[t] for t in PAIR_TYPES)
 
 # ------------------------------------------------------------- histograms --
 
+EDGE_DIGITS = 12   # significant digits kept in log-spaced bin edges
+
+
+def _round_edges(values):
+    """`values` rounded to EDGE_DIGITS significant digits.
+
+    np.geomspace's last bit depends on the CPU: numpy picks different maths
+    routines with and without AVX-512. Histograms whose edges differ at all
+    can't be added ("axes not mergable"), so a Dask run on mixed machines
+    failed when merging chunks (coffea-casa, 2026-12-10). Rounded, every
+    machine gets the same edges.
+    """
+    return np.array([float("%.*g" % (EDGE_DIGITS, v)) for v in values])
+
+
 def _log_axis(lo, hi, nbins, name, label):
     """Log-spaced bins from lo to hi, plus a first bin [0, lo)."""
-    edges = np.concatenate([[0.0], np.geomspace(lo, hi, nbins + 1)])
+    edges = np.concatenate([[0.0], _round_edges(np.geomspace(lo, hi, nbins + 1))])
     return hist.axis.Variable(edges, name=name, label=label)
 
 

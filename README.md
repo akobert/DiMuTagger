@@ -453,5 +453,15 @@ Still open:
   scheduler runs in the same process as the cluster object, so
   `client.run_on_scheduler` can find it (`gc`) and read its planned workers,
   their condor job ids and its scaling log.
+- With the workers fixed (sidm copied, 2026-12-10), the next run failed while
+  merging chunk outputs: `ValueError: axes not mergable`. Workers on Xeon
+  E5-2650 v3 nodes (129.93.182.127/.128, no AVX-512) built different
+  log-spaced bin edges than the newer AVX-512 node (129.93.183.30) and the
+  notebook pod, with the same numpy 2.4.2: numpy's maths routines differ with
+  AVX-512, in the last bit, and histograms whose edges differ at all can't be
+  added. The processor now rounds those edges to 12 significant digits
+  (`processor._round_edges`), so every machine gets the same ones. Outputs
+  saved before that have the unrounded edges (different by < 1e-12) and can't
+  be added to newer ones.
 - Histogram ranges on full samples.
 - Run 3: no LLPNanoAODs yet; era is carried as metadata only.

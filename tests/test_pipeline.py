@@ -152,6 +152,34 @@ def test_ancestor_histograms(iterative_run):
     assert mothers == {32: 5, 23: 2}
 
 
+def test_log_edges_same_on_every_cpu(monkeypatch):
+    """Log-spaced edges survive a few-ulp difference in np.geomspace (numpy's maths differs with AVX-512).
+
+    Unrounded, coffea-casa workers on different CPUs made histograms that could not be added.
+    """
+    from dimutagger import processor
+
+    hists = processor.make_hists()
+    axes = [a for h in hists.values() for a in h.axes if isinstance(a, hist.axis.Variable)]
+    assert axes
+    for axis in axes:
+        edges = np.asarray(axis.edges)
+        lo, hi, nbins = edges[1], edges[-1], len(edges) - 2
+        raw = np.geomspace(lo, hi, nbins + 1)
+        assert edges[0] == 0 and np.array_equal(processor._round_edges(raw), edges[1:]), axis.name
+        for direction in (np.inf, -np.inf):
+            shifted = raw.copy()
+            for _ in range(4):
+                shifted = np.nextafter(shifted, direction)
+                assert np.array_equal(processor._round_edges(shifted), edges[1:]), axis.name
+    # Histograms made where np.geomspace comes out one ulp higher add up with these.
+    real = np.geomspace
+    monkeypatch.setattr(np, "geomspace", lambda *args, **kwargs: np.nextafter(real(*args, **kwargs), np.inf))
+    other = processor.make_hists()
+    for name, h in hists.items():
+        h += other[name]
+
+
 def test_selection_options(synthetic_fileset, tmp_path):
     out = tmp_path / "h.coffea"
     run_script("run.py", "--fileset", synthetic_fileset, "--role", "background", "--maxchunks", 1,
