@@ -1,6 +1,7 @@
 """samples/samples.yaml + sidm's location YAMLs -> fileset (no file access)."""
 
 import json
+import os
 
 import pytest
 
@@ -59,6 +60,41 @@ def test_max_files_per_sample(synthetic_fileset):
     assert fileset["QCD_Pt50To80"]["metadata"]["nfiles"] == 3
     loaded = runner.load_fileset(synthetic_fileset, max_files={"QCD_*": 1, "*": None})
     assert all(len(e["files"]) == 1 for e in loaded.values())
+
+
+def test_damaged_files_left_out():
+    """qcd_muenriched's census_skip (samples/damaged_files.json) drops those files; max_files counts the rest."""
+    qcd = samples.load_samples()["qcd_muenriched"]
+    assert os.path.isfile(qcd["census_skip"])                                   # resolved next to samples.yaml
+    with open(qcd["census_skip"]) as handle:
+        listed = json.load(handle)
+    skip = listed["skip"]
+    assert {s: len(v) for s, v in skip.items()} == {"QCD_Pt120To170": 68, "QCD_Pt800To1000": 4}
+    assert all(set(listed["reasons"][s]) == set(v) for s, v in skip.items())
+    picks = ["QCD_Pt120To170", "QCD_Pt800To1000"]
+    fileset, problems = samples.build_fileset({"qcd_muenriched": qcd}, max_files=100, sample_patterns=picks)
+    assert problems == []
+    for sample, names in skip.items():
+        kept = {os.path.basename(f) for f in fileset[sample]["files"]}
+        assert len(kept) == 100 and not kept & set(names)
+    # Without the list they are among the first files, as in the run that found them.
+    plain = {k: v for k, v in qcd.items() if k != "census_skip"}
+    fileset, _ = samples.build_fileset({"qcd_muenriched": plain}, max_files={"QCD_Pt120To170": 100, "*": 10},
+                                       sample_patterns=picks)
+    for sample, names in skip.items():
+        assert set(names) <= {os.path.basename(f) for f in fileset[sample]["files"]}
+
+
+def test_census_skip_path(tmp_path):
+    """A census_skip file next to the samples YAML is used from there; other names are left for sidm."""
+    (tmp_path / "mine.json").write_text('{"skip": {}}')
+    group = "    role: background\n    process: p\n    location_cfg: backgrounds.yaml\n" \
+            "    ntuple_version: llpNanoAOD_v2\n    era: 2018\n    samples: [TTJets]\n"
+    (tmp_path / "s.yaml").write_text("groups:\n  a:\n" + group + "    census_skip: mine.json\n"
+                                     "  b:\n" + group + "    census_skip: backgrounds_skimmed.skip.json\n")
+    groups = samples.load_samples(str(tmp_path / "s.yaml"))
+    assert groups["a"]["census_skip"] == str(tmp_path / "mine.json")
+    assert groups["b"]["census_skip"] == "backgrounds_skimmed.skip.json"
 
 
 def test_make_fileset_script(tmp_path):

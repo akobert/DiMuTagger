@@ -401,13 +401,31 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   every branch of each file through xcache, most of them branches processing
   never reads (so probably not cached). It now reads only the branches
   processing read; its log line says how many. One `QCD_Pt30To50` file
-  worked on the retry. 65 of the 68 `QCD_Pt120To170` files and the 4
-  `QCD_Pt800To1000` files failed in `GenPart_eta` with `lzma data error`
-  (processing reads it for the truth labels); 3 more timed out during the check
-  (`Operation expired`), so they were not retried. The only
-  `4Mu_500GeV_1p2GeV_0p19mm` file, which gave 88–92k candidates in earlier
-  runs, failed too: the check found `lzma data error` in `SubGenJetAK8_eta`, a
-  branch processing never reads, so why processing failed on it is not known.
+  worked on the retry. 68 of the 100 `QCD_Pt120To170` files gave no output:
+  65 failed in `GenPart_eta` with `lzma data error` (processing reads it for
+  the truth labels) and 3 timed out during the check (`Operation expired`), so
+  they were not retried. 4 of the 10 `QCD_Pt800To1000` files failed in
+  `GenPart_eta` too. The only `4Mu_500GeV_1p2GeV_0p19mm` file, which gave
+  88–92k candidates in earlier runs, failed too: the check found `lzma data
+  error` in `SubGenJetAK8_eta`, a branch processing never reads, so why
+  processing failed on it is not known.
+- The rerun on 2026-12-10 (after the worker fixes below) went through in about
+  10 min. `4Mu_500GeV_1p2GeV_0p19mm` and the `QCD_Pt30To50` file gave output
+  this time. The same 68 `QCD_Pt120To170` files gave none: 66 with `lzma data
+  error` in `GenPart_eta`, and 2 (`output_104`, `output_1015`) that xcache and
+  the CMS global redirector cannot open at all (the source does not serve
+  them); likewise the same 4 `QCD_Pt800To1000` files. Decoding every
+  compressed block of three of them through xcache (cramjam, and Python's
+  `lzma`, which checks each block's CRC) found 1–5 bad blocks per file, all
+  in the first few `GenPart_eta` baskets, out of 12–24k: in each, the bytes
+  from a 4 KiB file boundary to the block's last byte are zeros, and the bytes
+  after it are intact. A cache does not know where ROOT's blocks end, so the
+  files were most likely written damaged. These 72 files are listed in
+  `samples/damaged_files.json` (the `census_skip` of `qcd_muenriched`), so
+  runs leave them out and take the next files in SIDM's list instead. More of
+  those two samples are probably damaged (68 of the first 100 `QCD_Pt120To170`
+  files, 4 of the first 10 `QCD_Pt800To1000`; they have 4507 and 5022 files):
+  runs still skip any such file on their own, and it can be added to the list.
 
 Still open:
 - coffea-casa's adaptive scaling once retired the only worker in the middle of a

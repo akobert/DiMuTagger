@@ -15,7 +15,10 @@
 #   era            label written to the outputs; also the sidm "year" key
 #   samples        list of fnmatch patterns on SIDM sample names
 #   enabled        false: only used with --groups <name>
-#   census_skip    optional sidm census skip list (sidm/configs/census/)
+#   census_skip    optional list of files to leave out: a file in this directory
+#                  (e.g. damaged_files.json) or a sidm census skip list
+#                  (sidm/configs/census/). Format {"skip": {sample: [file names]}};
+#                  max_files then counts from the files that are left.
 #
 # Only 2018 LLPNanoAODs exist so far (all produced with LLPNanoAOD in
 # CMSSW_10_6). Run 3 groups go here once those files exist.
@@ -48,6 +51,7 @@ groups:
     ntuple_version: llpNanoAOD_v2
     era: "2018"
     samples: ["QCD_Pt*"]
+    census_skip: damaged_files.json   # damaged or unavailable files found so far
     enabled: true
 
   ttbar:

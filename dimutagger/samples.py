@@ -35,6 +35,11 @@ def load_samples(path=None):
         if group["role"] not in ROLES:
             raise ValueError("samples group %s: role must be one of %s" % (name, ", ".join(ROLES)))
         group["era"] = str(group["era"])
+        skip = group.get("census_skip")
+        if skip:                                   # a file next to samples.yaml, else a name sidm resolves
+            here = os.path.join(os.path.dirname(os.path.abspath(path or DEFAULT_SAMPLES)), skip)
+            if os.path.isfile(here):
+                group["census_skip"] = here
     return groups
 
 
@@ -135,7 +140,7 @@ def build_fileset(groups, max_files=None, redirector=None, sample_patterns=None)
             if redirector:
                 files = [f.replace(XCACHE, redirector.rstrip("/") + "//", 1) for f in files]
             if not files:
-                problems.append("sample %s: no files" % sample)
+                problems.append("sample %s: no files%s" % (sample, " left after census_skip" if group.get("census_skip") else ""))
                 continue
             sidm_meta = entry.get("metadata", {})
             is_data = bool(sidm_meta.get("is_data", False)) or group["role"] == "data"
