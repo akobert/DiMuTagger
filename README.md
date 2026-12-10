@@ -369,6 +369,10 @@ Run locally (2026-11-30) on the first file of `4Mu_500GeV_1p2GeV_9p6mm`,
   notebook's one-line Dask progress was invisible. It is now an ipywidgets
   widget, and each stage's last line is printed, e.g.
   `Processing done: 2412/2412 chunk in 1:23:45`: that is how long it took.
+  The widget does not always show there either: at times only "Error
+  displaying widget: model not found" appears, with no line at all. So the
+  notebook now prints the line once a minute instead (`PROGRESS = "print"`;
+  `runner.run(progress="print")`).
 - In the `bkg_lowpt` run (2026-12-03, 1126 files), 74 input files gave no
   output: 68 of 100 for `QCD_Pt120To170` and 4 of 10 for `QCD_Pt800To1000`, as
   in earlier runs, but also the only `4Mu_500GeV_5p0GeV_40p0mm` file, which

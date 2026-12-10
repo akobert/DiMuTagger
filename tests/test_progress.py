@@ -75,3 +75,38 @@ def test_one_line_restores_coffea():
             raise RuntimeError("run failed")
     assert _dask.progress is original
     assert not progress.in_kernel()
+
+
+def test_print_mode(monkeypatch, capsys):
+    """mode="print": printed lines (at most one per PRINT_EVERY seconds) anywhere, even with ipywidgets."""
+    clock = iter([0.0, 30.0, progress.PRINT_EVERY + 1])
+    monkeypatch.setattr(progress.time, "monotonic", lambda: next(clock))
+    line = progress.Line(notebook=True, mode="print")
+    assert line.mode == "print" and progress.PRINT_EVERY == 60
+    line.start()
+    for text in ("Preprocessing  1/9", "Preprocessing  2/9", "Preprocessing  3/9"):
+        line.show(text)
+    line.finish("Preprocessing done")
+    assert capsys.readouterr().out == "Preprocessing  1/9\nPreprocessing  3/9\nPreprocessing done\n"
+    with pytest.raises(ValueError, match="mode must be one of widget, print, text"):
+        progress.Line(mode="bar")
+
+
+def test_for_setting():
+    """The run's progress setting: print or line patch coffea with a Line; rich, and auto outside a notebook, do not."""
+    from coffea.processor import _dask
+
+    from dimutagger import runner
+
+    original = _dask.progress
+    for setting, mode in (("print", "print"), ("line", "text")):
+        with progress.for_setting(setting) as line:
+            assert _dask.progress is not original and line.mode == mode
+        assert _dask.progress is original
+    for setting in ("rich", "auto"):                      # auto: not in a notebook here
+        with progress.for_setting(setting) as line:
+            assert line is None and _dask.progress is original
+    with pytest.raises(ValueError, match="progress must be one of auto, line, print, rich, not 'bar'"):
+        progress.for_setting("bar")
+    with pytest.raises(ValueError, match="progress must be one of auto, line, print, rich, not 'bar'"):
+        runner.run({}, None, None, progress="bar")

@@ -9,11 +9,13 @@ notebook keeps how long each stage took.
 
 In a notebook the live line is an ipywidgets HTML widget. Updating a displayed
 output in place (``display(..., display_id=True)``) shows nothing on
-coffea-casa (JupyterLab 4.5 with jupyter-collaboration 4.3), while widgets do.
-Without ipywidgets, a notebook gets a printed line at the start of a stage and
-every PRINT_EVERY seconds. In a terminal it is one stdout line rewritten with
-``\\r``. It covers coffea's Dask executor only; the iterative and futures
-executors keep coffea's bars.
+coffea-casa (JupyterLab 4.5 with jupyter-collaboration 4.3). Widgets show
+there, but not always: at times only "Error displaying widget: model not
+found" appears, with no line at all. The "print" setting, and a notebook
+without ipywidgets, get a printed line at the start of a stage and every
+PRINT_EVERY seconds instead, which always shows. In a terminal it is one stdout line
+rewritten with ``\\r``. It covers coffea's Dask executor only; the iterative
+and futures executors keep coffea's bars.
 """
 
 import contextlib
@@ -23,7 +25,9 @@ import sys
 import time
 
 BAR_WIDTH = 30
-PRINT_EVERY = 300.0    # seconds between printed lines in a notebook without ipywidgets
+PRINT_EVERY = 60.0     # seconds between printed lines ("print" mode)
+MODES = ("widget", "print", "text")
+SETTINGS = ("auto", "line", "print", "rich")   # what a run's `progress` can be (``for_setting``)
 
 
 def in_kernel():
@@ -53,14 +57,19 @@ def text(stage, done, total, unit, elapsed, status=None):
 class Line:
     """One progress line per stage: ``show`` replaces it, ``finish`` keeps its last version.
 
-    `notebook`: None = inside a Jupyter kernel or not. The live line is an
-    ipywidgets widget in a notebook ("widget"), printed lines in a notebook
-    without ipywidgets ("print"), or stdout rewritten with \\r ("text").
+    `mode`: "widget" (an ipywidgets widget in a notebook), "print" (printed
+    lines, at most one per PRINT_EVERY seconds) or "text" (stdout rewritten
+    with \\r). None chooses: "text" outside a notebook, "widget" in one, or
+    "print" without ipywidgets. `notebook`: None = inside a Jupyter kernel or not.
     """
 
-    def __init__(self, notebook=None):
-        notebook = in_kernel() if notebook is None else notebook
-        self.mode = ("widget" if _has_widgets() else "print") if notebook else "text"
+    def __init__(self, notebook=None, mode=None):
+        if mode is None:
+            notebook = in_kernel() if notebook is None else notebook
+            mode = ("widget" if _has_widgets() else "print") if notebook else "text"
+        elif mode not in MODES:
+            raise ValueError("mode must be one of %s, not %r" % (", ".join(MODES), mode))
+        self.mode = mode
         self._widget = None
         self._last = ""
         self._printed_at = None
@@ -136,9 +145,27 @@ def _bar_class():
     return OneLineBar
 
 
+def for_setting(setting):
+    """The progress a run's `setting` asks for, as a context manager around the run.
+
+    "line": one line per stage (``one_line``: a widget in a notebook, else
+    stdout); "print": printed lines, one every PRINT_EVERY seconds, for a
+    notebook that does not show the widget; "rich": coffea's own bars; "auto":
+    "line" in a Jupyter notebook, where coffea's bars stack up and jump, and
+    "rich" elsewhere.
+    """
+    if setting not in SETTINGS:
+        raise ValueError("progress must be one of %s, not %r" % (", ".join(SETTINGS), setting))
+    if setting == "print":
+        return one_line(mode="print")
+    if setting == "line" or (setting == "auto" and in_kernel()):
+        return one_line()
+    return contextlib.nullcontext()
+
+
 @contextlib.contextmanager
-def one_line(notebook=None):
-    """Within the block, coffea's Dask executor reports progress on one ``Line``.
+def one_line(notebook=None, mode=None):
+    """Within the block, coffea's Dask executor reports progress on one ``Line`` (`notebook`, `mode` as there).
 
     coffea's DaskExecutor imports ``coffea.processor._dask.progress`` each time
     it runs, so replacing that function here is enough; it is put back on exit.
@@ -152,7 +179,7 @@ def one_line(notebook=None):
     if original is None:
         yield None
         return
-    line = Line(notebook)
+    line = Line(notebook, mode)
     bar_class = _bar_class()
 
     def progress(*futures, complete=True, **kwargs):

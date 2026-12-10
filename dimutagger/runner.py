@@ -335,20 +335,19 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
     line before each of these steps.
 
     `progress`, for the Dask executor: "line" shows only the current stage on
-    one line, replaced in place (``progress.one_line``); "rich" keeps coffea's
-    bars; "auto" (default) is "line" in a Jupyter notebook, where coffea's bars
-    stack up and jump, and "rich" elsewhere.
+    one line, replaced in place (``progress.one_line``); "print" prints that
+    line once a minute instead, for a notebook that does not show the live
+    line; "rich" keeps coffea's bars; "auto" (default) is "line" in a Jupyter
+    notebook, where coffea's bars stack up and jump, and "rich" elsewhere
+    (``progress.for_setting``).
     """
-    import contextlib
-
     from coffea import processor
 
-    from .progress import in_kernel, one_line
+    from .progress import SETTINGS, for_setting
     from .schema import DiMuSchema
 
-    if progress not in ("auto", "line", "rich"):
-        raise ValueError("progress must be 'auto', 'line' or 'rich', not %r" % (progress,))
-    line = progress == "line" or (progress == "auto" and in_kernel())
+    if progress not in SETTINGS:
+        raise ValueError("progress must be one of %s, not %r" % (", ".join(SETTINGS), progress))
 
     def one_pass(files):
         def call(**options):
@@ -361,7 +360,7 @@ def run(fileset, processor_instance, executor, chunksize=100_000, maxchunks=None
                 savemetrics=savemetrics,
                 **options,
             )
-            with one_line() if line else contextlib.nullcontext():
+            with for_setting(progress):
                 return runner(files, processor_instance=processor_instance)
 
         try:
@@ -483,8 +482,8 @@ def check_file(path, treename=TREE, branches=None):
 def check_files(files, executor=None, log=print, progress="auto", branches=None):
     """{file: ``check_file(file, branches=branches)``}, on the Dask workers if `executor` has a client.
 
-    None if that fails. `progress` as in ``run`` ("auto", "line" or "rich"),
-    for the Dask workers; None shows none.
+    None if that fails. `progress` as in ``run`` ("auto", "line", "print" or
+    "rich"), for the Dask workers; None shows none.
     """
     client = getattr(executor, "client", None)
     log("Checking why %d input file(s) gave no output, reading %s"
@@ -507,15 +506,12 @@ def check_files(files, executor=None, log=print, progress="auto", branches=None)
 
 
 def _show_progress(futures, stage, unit, progress):
-    """Wait for Dask `futures` showing the progress as coffea does (one line in a notebook)."""
-    import contextlib
-
+    """Wait for Dask `futures` showing the progress as coffea does (`progress` as in ``run``)."""
     from coffea.processor import _dask
 
-    from .progress import in_kernel, one_line
+    from .progress import for_setting
 
-    line = progress == "line" or (progress == "auto" and in_kernel())
-    with one_line() if line else contextlib.nullcontext():
+    with for_setting(progress):
         _dask.progress(futures, description="[green]%s" % stage, unit=unit)
 
 
